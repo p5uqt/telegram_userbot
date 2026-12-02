@@ -201,6 +201,7 @@ Everything else goes into `persona.md` (see below).
 | `READ_DELAY_MIN` / `READ_DELAY_MAX` | `15` / `90` | pause before reading, seconds (private chats) |
 | `TYPING_CHARS_PER_SECOND` | `5` | "typing" speed: the longer the message, the longer "typing…" shows before sending |
 | `TYPING_MAX_SECONDS` | `30` | cap on "typing…" per message, seconds |
+| `ANON_TYPING_SPEED` | `1.6` | how many times faster the bot "types" in the anonymous chat (1 — as in private chats) |
 | `TYPING_FIRST_SECONDS` / `TYPING_NEXT_SECONDS` | `-1` / `-1` | minimum "typing…" before the first / each next message of a reply, seconds; `-1` — automatic by length |
 | `MAX_REPLY_CHARS` | `230` | longer replies are cut to the first sentences |
 | `QUIET_SECONDS` | `12` | wait until the other person finishes a burst of messages |
@@ -233,6 +234,7 @@ Everything else goes into `persona.md` (see below).
 | `PERSONA` | empty | personality from `personas/<name>/` (usually set in `accounts/<account>/.env`, see [Multiple accounts](#multiple-accounts)) |
 | `TG_TIMEOUT_SECONDS` | `60` | timeout for Telegram requests |
 | `WORKER_MAX_SECONDS` | `900` | a reply "hanging" longer than this is dropped and regenerated once |
+| `LOOP_STALL_SECONDS` | `180` | the whole bot froze for this long — it logs where it got stuck and exits; `run.sh` / systemd start it again. `0` — off |
 | `MEMORY_SUMMARY_EVERY` | `10` | after how many new messages to update the note about a person |
 | `MEMORY_BOOTSTRAP_MESSAGES` | `400` | how many latest messages to read when a chat is first seen; `0` — the whole conversation |
 | `MEMORY_LOG_LINES` | `300` | how many latest lines of the conversation to keep in `state/contacts/<id>.md`; older ones go to the archive. `0` — never archive |
@@ -920,7 +922,9 @@ The conversation rules are the `rules` key in `personality.toml` — adjust them
 
 | File | What it is |
 |---|---|
-| `userbot.py` | the bot itself |
+| `userbot.py` | starts the bot (the code is in `bot/`) |
+| `bot/` | the bot's code by topic: `config` (settings), `responder` (answering a chat), `postprocess` (cleaning the model's reply), `talk` (reading the conversation), `mymedia`, `memory`, `commands`, `handlers`, `app` (startup)… — see `bot/__init__.py` |
+| `tests/` | tests: `.venv/bin/python -m unittest` (don't touch Telegram, the model or `state/`) |
 | `control_bot.py` | the control bot (optional): `ub` in a Telegram bot, see "Control bot" |
 | `ub`, `ub.py` | control a running bot from another terminal: `./ub` |
 | `.env.example` | settings template → copy to `.env` |

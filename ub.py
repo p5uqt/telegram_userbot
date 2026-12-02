@@ -355,10 +355,12 @@ class LogView:
 def log_mode(n: int, every: bool = False) -> None:
     """Как раньше в ./run.sh: лог бота вживую. every=True — логи всех аккаунтов разом.
     Ctrl+C — обратно в ub."""
-    names = accounts.list_accounts() if every else [state["account"]]
+    names = accounts.list_accounts() if every else [state["account"] or accounts.MAIN]
     logs = {name: log_path(name) for name in names if log_path(name).exists()}
     if not logs:
-        print(f"лога нет ({log_path(state['account'])}) — бот запущен не через ./run.sh?")
+        # в общем режиме state["account"] — None: log_path(None) падал с TypeError
+        where = ", ".join(str(log_path(n)) for n in names) or "аккаунтов нет"
+        print(f"лога нет ({where}) — бот запущен не через ./run.sh?")
         return
     view = LogView(list(logs))
     what = f"логи аккаунтов {', '.join(logs)}" if view.many else f"лог бота {next(iter(logs))}"
