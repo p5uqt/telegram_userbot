@@ -16,9 +16,7 @@ userbot. Всем остальным бот молчит, а попытка пи
 import asyncio
 import fcntl
 import hashlib
-import html
 import json
-import re
 import time
 
 from telethon import Button, TelegramClient, events
@@ -26,457 +24,30 @@ from telethon.tl import functions, types
 
 import accounts
 
-CHUNK = 3900          # Telegram режет сообщения на 4096 символах
+from bot.control_views import label, metrics, nav, overview
+from bot.control_link import Link, oneshot, running
+from bot.control_ui import (
+    KB_TEXT,
+    LANGS,
+    LOG_EVERY,
+    LOG_LIVE_MIN,
+    MENU,
+    H,
+    btn,
+    chunks,
+    log,
+    log_tail,
+    short,
+    styled_button,
+    tr,
+)
+
+
 PAGE = 8              # чатов на страницу
-LANGS = ("en", "ru")
 _ALL_SUFFIX = {"restart", "pause", "resume", "status", "media"}
 _DRAFT_OK = {"+", "ok", "ок", "да", "го", "отправь", "отправить", "👍", "yes", "y", "send"}
 _DRAFT_FORCE = {"ok!", "ок!", "+!"}
 _DRAFT_NO = {"-", "no", "нет", "не надо", "отмена", "не отправляй", "cancel", "👎", "n"}
-
-# ── тексты интерфейса ────────────────────────────────────────────────────────
-T = {
-    "en": {
-        "kb_status": "📊 Status", "kb_chats": "💬 Chats", "kb_drafts": "✋ Drafts", "kb_menu": "☰ Menu",
-        "start": "👋 Userbot control bot. The buttons below are the main thing; any ub command can also be "
-                 "typed as text (help lists them).",
-        "help": (
-            "Userbot control bot.\n\n"
-            "Buttons below: 📊 Status · 💬 Chats (tap a person for a card with actions) · ✋ Drafts · ☰ Menu.\n"
-            "Language: 🌐 in the menu or /language.\n\n"
-            "Any ub command can be typed as text (without the dot and .ub), e.g.:\n"
-            "  status · chats · open 3 · close · history @masha 30\n"
-            "  tell @masha ask about the exam — an instruction the bot follows in its own words\n"
-            "  write @masha hi, it's me — a message from you as is\n"
-            "  note @masha her name is Anna — fix what the bot remembers about her\n"
-            "  undo · drafts · ok 12 · edit 12 <text> · no 12 · redo 12\n"
-            "  approve @masha on · set @masha delay 5-20 · allow @x · deny @x · mute @x\n"
-            "  pause · resume · restart · reset · sync @x\n"
-            "Bot's own commands:\n"
-            "  accounts · use <name> · all <command> · language\n"
-            "  logs — log screen (filters, ▶️ live) · logs live — straight to live · logs 100 — as text\n\n"
-            "open <who> — that chat's conversation arrives here live; close — stop.\n"
-            "Drafts come with buttons; reply to a draft card with your text to send it instead.\n"
-            "Note: the output of typed commands comes from the userbot and is in Russian."),
-        "running": "▶️ running", "paused": "⏸ <b>paused</b>", "asleep": "🌙 asleep until {t}",
-        "thinking": "💭 thinking: {n}", "drafts_wait": "✋ waiting for approval: <b>{n}</b>",
-        "approve_all": "✋ reply approval: on for everyone", "sleep": "🌙 sleep: {s}",
-        "anon": "🎭 anonymous chat: @{a}",
-        "b_status": "📊 Status", "b_chats": "💬 Chats", "b_drafts": "✋ Drafts", "b_drafts_n": "✋ Drafts ({n})",
-        "b_pause": "⏸ Pause", "b_resume": "▶️ Resume", "b_log": "📜 Log", "b_help": "❓ Help",
-        "b_accounts": "👥 Accounts", "b_refresh": "🔄 Refresh", "b_menu": "⬅️ Menu", "b_lang": "🌐 Language",
-        "b_back_chats": "⬅️ Chats", "b_back_chat": "⬅️ To chat", "b_cancel": "Cancel",
-        "s_account": "account", "s_persona": "persona", "s_model": "model", "s_free": "free",
-        "s_queue": "queue: {n}", "s_noqueue": "no queue", "s_whitelist": "whitelist",
-        "s_noncontacts": "non-contacts", "s_yes": "yes", "s_no": "no", "s_anon": "anonymous chat",
-        "s_muted": "muted", "s_hints": "instructions", "s_sleep": "sleep", "s_off": "off",
-        "s_asleep": "{span}, asleep until {t}", "s_approve": "approval", "s_all": "everyone",
-        "s_chats": "chats: {c}", "s_chatcfg": "per-chat settings", "s_notify": "notifications",
-        "s_media": "own media", "s_media_ask": "only when asked", "s_media_queue": "delayed: {n}",
-        "s_calls": "calls", "s_thinking": "thinking now",
-        "chats_title": "💬 <b>Chats</b>  ·  {p}/{n}",
-        "chats_legend": "<i>✋ draft · 📝 instruction · 💭 thinking · 🔇 muted · (n) unread</i>",
-        "c_anon": "🎭 anonymous chat",
-        "c_not_allowed": "⛔ the bot doesn't reply to them (not whitelisted / deny / mute)",
-        "c_muted": "🔇 muted", "c_thinking": "💭 the bot is thinking about a reply",
-        "c_draft": "✋ draft #{n} is waiting", "c_hint": "📝 instruction: «{h}»",
-        "c_approve": "✋ approval: {v}", "c_as_all": " (same as everyone)", "on": "on", "off": "off",
-        "c_night": "🌙 at night: {v}", "c_night_reply": "replies", "c_night_sleep": "sleeps, like everyone",
-        "c_settings": "⚙️ {s}", "c_watching": "👁 the conversation arrives here live",
-        "c_undo_q": "🗑 <b>Delete the bot's last reply for both sides?</b>",
-        "b_hist": "📜 History", "b_watch": "👁 Live", "b_unwatch": "🙈 Stop watching", "b_tell": "💡 Instruction",
-        "b_write": "✍️ Write", "b_memory": "🧠 Memory", "b_undo": "🗑 Delete reply", "b_mute": "🔇 Mute",
-        "b_unmute": "🔈 Unmute", "b_appr_on": "✋ Approval: on", "b_appr_off": "✋ Approval: off",
-        "b_night_reply": "☀️ Reply at night", "b_night_sleep": "🌙 Sleep at night", "b_yes_delete": "🗑 Yes, delete",
-        "b_send_n": "✅ Send #{n}", "b_dont_send": "❌ Don't send",
-        "d_title": "✋ <b>Drafts</b>", "d_none": "✋ <b>No drafts</b>", "d_item": "<b>#{no}</b> → {who} · {age} min",
-        "d_legend": "<i>✅ send · 🔁 rewrite · ❌ don't send. Your own text — reply to the draft card or "
-                    "edit N text</i>",
-        "card_head": "✋ draft #{no} → {who}", "card_hint": "(on your instruction: «{h}»)",
-        "card_media": "+ media: {m}", "card_cap": ", text with it: «{c}»", "card_file": "+ file: {f}",
-        "card_create": "+ create file: {f}",
-        "card_help": "Reply to this message with your own text to send it instead. Also: + send · - drop · "
-                     "redo [what to change]",
-        "b_card_send": "✅ Send", "b_card_redo": "🔁 Rewrite", "b_card_no": "❌ Don't send",
-        "done_sent": "✅ sent", "done_edited": "✏️ your text was sent instead",
-        "done_replaced": "🔁 replaced by a newer draft", "done_redo": "🔁 rewriting — a new draft will come",
-        "done_cancelled": "❌ not sent",
-        "a_title": "👥 <b>Accounts</b>", "a_legend": "<i>● running · ○ not running · ✓ selected</i>",
-        "p_tell": "💡 Write an instruction for <b>{name}</b> — the bot will follow it in its own words, as if it "
-                  "decided itself (a topic, a question, «send a cat photo»).",
-        "p_write": "✍️ Write a message for <b>{name}</b> — it goes <b>from you as is</b>, and the bot steps aside "
-                   "in this chat for TAKEOVER_MINUTES.",
-        "p_note": "🧠 What to remember or fix about <b>{name}</b>? E.g. «her name is Anna, not Masha» or «forget "
-                  "about work». Nothing is sent to them.",
-        "p_next": "<i>Your next message is the text. Changed your mind — «Cancel».</i>",
-        "t_cancelled": "cancelled", "t_nothing": "nothing to cancel", "t_account": "account {a}",
-        "t_account_down": "account {a} (not running now — will connect when it's up)",
-        "t_watch": "👁 watching live", "t_unwatch": "🙈 stopped watching", "t_muted": "🔇 muted",
-        "t_unmuted": "🔈 unmuted", "t_appr_on": "✋ approval on", "t_appr_off": "✋ approval off",
-        "t_night_reply": "☀️ will reply at night", "t_night_sleep": "🌙 will sleep at night",
-        "t_deleted": "🗑 deleted for both sides", "t_paused": "⏸ auto-replies paused",
-        "t_resumed": "▶️ auto-replies on", "t_sending": "📤 sending", "t_dropped": "🗑 won't send",
-        "t_redo": "🔁 rewriting — a new draft will come",
-        "t_tell_ok": "📝 instruction for {name} saved — the bot will follow it",
-        "t_write_ok": "✎ sent from you to {name}", "t_note_ok": "🧠 memory about {name} updated",
-        "t_force": "they wrote more after this draft — the bot is preparing a new one. Send this anyway: ok! {n}",
-        "use_usage": "use <name> — accounts shows the list", "no_account": "no account «{a}» — accounts",
-        "all_usage": "all <command>, e.g. all pause", "none_running": "no account is running",
-        "no_log": "no log ({f}) — the bot wasn't started with ./run.sh? (under systemd — journalctl)",
-        "log_head": "── log {a}, last lines: {n} ──",
-        "not_needed": "not needed in the bot: just close the chat. To stop auto-replies — pause",
-        "not_running": "{a} is not running",
-        "conn_lost": "{a}: connection dropped (restarting?) — try again in a couple of seconds",
-        "no_answer": "{a} didn't answer in {t} s",
-        "unavailable": "{a} is unavailable now (not running or restarting)", "conn_error": "{a}: connection error ({e})",
-        "restarting": "restarting — reconnecting…", "back_online": "back online", "chat_open": ", chat {c} is open",
-        "lang_set": "🌐 Language: English",
-        "log_title": "📜 <b>Log {a}</b>", "log_empty": "(nothing here yet)",
-        "f_all": "all", "f_chat": "chats", "f_err": "errors",
-        "b_live": "▶️ Live", "b_stop": "⏸ Stop",
-        "live_on": "🟢 live · updates every {s} s · auto-stop in {m} min",
-        "live_off": "⏹ stopped", "live_timeout": "⏹ stopped after {m} min — ▶️ to continue",
-        "t_live_on": "🟢 live log on", "t_live_off": "⏹ live log stopped",
-    },
-    "ru": {
-        "kb_status": "📊 Статус", "kb_chats": "💬 Чаты", "kb_drafts": "✋ Черновики", "kb_menu": "☰ Меню",
-        "start": "👋 Бот управления userbot. Кнопки внизу — главное; любые команды ub можно писать текстом "
-                 "(help — все).",
-        "help": (
-            "Бот управления userbot.\n\n"
-            "Кнопки внизу: 📊 Статус · 💬 Чаты (нажми человека — карточка с действиями) · ✋ Черновики · ☰ Меню.\n"
-            "Язык: 🌐 в меню или /language.\n\n"
-            "Любую команду ub можно написать текстом (без точки и .ub), например:\n"
-            "  status · chats · open 3 · close · history @masha 30\n"
-            "  tell @masha спроси про экзамен — указание, бот выполнит своими словами\n"
-            "  write @masha привет, это я — сообщение от тебя как есть\n"
-            "  note @masha её зовут Аня — поправить, что бот о ней помнит\n"
-            "  undo · drafts · ok 12 · edit 12 <текст> · no 12 · redo 12\n"
-            "  approve @masha on · set @masha delay 5-20 · allow @x · deny @x · mute @x\n"
-            "  pause · resume · restart · reset · sync @x\n"
-            "Команды самого бота:\n"
-            "  accounts · use <имя> · all <команда> · language\n"
-            "  logs — экран лога (фильтры, ▶️ вживую) · logs live — сразу вживую · logs 100 — текстом\n\n"
-            "open <кто> — переписка этого чата будет приходить сюда вживую; close — перестать.\n"
-            "Черновики приходят с кнопками; ответь на карточку своим текстом — он уйдёт вместо черновика."),
-        "running": "▶️ работает", "paused": "⏸ <b>на паузе</b>", "asleep": "🌙 спит до {t}",
-        "thinking": "💭 думает: {n}", "drafts_wait": "✋ ждут подтверждения: <b>{n}</b>",
-        "approve_all": "✋ подтверждение ответов: вкл для всех", "sleep": "🌙 сон: {s}",
-        "anon": "🎭 анонимный чат: @{a}",
-        "b_status": "📊 Статус", "b_chats": "💬 Чаты", "b_drafts": "✋ Черновики", "b_drafts_n": "✋ Черновики ({n})",
-        "b_pause": "⏸ Пауза", "b_resume": "▶️ Продолжить", "b_log": "📜 Лог", "b_help": "❓ Справка",
-        "b_accounts": "👥 Аккаунты", "b_refresh": "🔄 Обновить", "b_menu": "⬅️ Меню", "b_lang": "🌐 Язык",
-        "b_back_chats": "⬅️ Чаты", "b_back_chat": "⬅️ К чату", "b_cancel": "Отмена",
-        "s_account": "аккаунт", "s_persona": "личность", "s_model": "модель", "s_free": "свободна",
-        "s_queue": "очередь: {n}", "s_noqueue": "без очереди", "s_whitelist": "белый список",
-        "s_noncontacts": "не-контакты", "s_yes": "да", "s_no": "нет", "s_anon": "анонимный чат",
-        "s_muted": "заглушены", "s_hints": "указания", "s_sleep": "сон", "s_off": "выкл",
-        "s_asleep": "{span}, сплю до {t}", "s_approve": "подтверждение", "s_all": "всё",
-        "s_chats": "чаты: {c}", "s_chatcfg": "настройки чатов", "s_notify": "уведомления",
-        "s_media": "свои медиа", "s_media_ask": "только по просьбе", "s_media_queue": "отложено: {n}",
-        "s_calls": "звонки", "s_thinking": "думает сейчас",
-        "chats_title": "💬 <b>Чаты</b>  ·  {p}/{n}",
-        "chats_legend": "<i>✋ черновик · 📝 указание · 💭 думает · 🔇 заглушён · (n) непрочитанные</i>",
-        "c_anon": "🎭 анонимный чат", "c_not_allowed": "⛔ бот ему не отвечает (нет в белом списке / deny / mute)",
-        "c_muted": "🔇 заглушён", "c_thinking": "💭 бот сейчас думает над ответом",
-        "c_draft": "✋ ждёт черновик #{n}", "c_hint": "📝 указание: «{h}»",
-        "c_approve": "✋ подтверждение: {v}", "c_as_all": " (как у всех)", "on": "вкл", "off": "выкл",
-        "c_night": "🌙 ночью: {v}", "c_night_reply": "отвечает", "c_night_sleep": "спит, как все",
-        "c_settings": "⚙️ {s}", "c_watching": "👁 переписка приходит сюда вживую",
-        "c_undo_q": "🗑 <b>Удалить у обоих последний ответ бота?</b>",
-        "b_hist": "📜 История", "b_watch": "👁 Вживую", "b_unwatch": "🙈 Не смотреть", "b_tell": "💡 Указание",
-        "b_write": "✍️ Написать", "b_memory": "🧠 Память", "b_undo": "🗑 Удалить ответ", "b_mute": "🔇 Заглушить",
-        "b_unmute": "🔈 Включить", "b_appr_on": "✋ Подтв.: вкл", "b_appr_off": "✋ Подтв.: выкл",
-        "b_night_reply": "☀️ Отвечать ночью", "b_night_sleep": "🌙 Спать ночью", "b_yes_delete": "🗑 Да, удалить",
-        "b_send_n": "✅ Отправить #{n}", "b_dont_send": "❌ Не отправлять",
-        "d_title": "✋ <b>Черновики</b>", "d_none": "✋ <b>Черновиков нет</b>", "d_item": "<b>#{no}</b> → {who} · {age} мин",
-        "d_legend": "<i>✅ отправить · 🔁 переписать · ❌ не отправлять. Свой текст — ответь на карточку черновика "
-                    "или edit N текст</i>",
-        "card_head": "✋ черновик #{no} → {who}", "card_hint": "(по твоему указанию: «{h}»)",
-        "card_media": "+ медиа: {m}", "card_cap": ", текст к нему: «{c}»", "card_file": "+ файл: {f}",
-        "card_create": "+ создать файл: {f}",
-        "card_help": "Ответь на это сообщение своим текстом — он уйдёт вместо черновика. Ещё: + отправить · "
-                     "- не отправлять · redo [что иначе]",
-        "b_card_send": "✅ Отправить", "b_card_redo": "🔁 Переписать", "b_card_no": "❌ Не отправлять",
-        "done_sent": "✅ отправлен", "done_edited": "✏️ вместо него отправлен твой текст",
-        "done_replaced": "🔁 заменён новым черновиком", "done_redo": "🔁 переписываю — придёт новый черновик",
-        "done_cancelled": "❌ не отправлен",
-        "a_title": "👥 <b>Аккаунты</b>", "a_legend": "<i>● запущен · ○ не запущен · ✓ выбран</i>",
-        "p_tell": "💡 Напиши указание для <b>{name}</b> — бот выполнит его своими словами, как будто сам решил "
-                  "(тема, вопрос, «скинь фото кота»).",
-        "p_write": "✍️ Напиши сообщение для <b>{name}</b> — оно уйдёт <b>от тебя как есть</b>, а бот уступит тебе "
-                   "чат на TAKEOVER_MINUTES.",
-        "p_note": "🧠 Что запомнить или исправить о <b>{name}</b>? Например: «её зовут Аня, не Маша» или «забудь "
-                  "про работу». Ему ничего не уходит.",
-        "p_next": "<i>Следующее твоё сообщение — это он и есть. Передумал — «Отмена».</i>",
-        "t_cancelled": "отменил", "t_nothing": "нечего отменять", "t_account": "аккаунт {a}",
-        "t_account_down": "аккаунт {a} (сейчас не запущен — подключусь, когда поднимется)",
-        "t_watch": "👁 смотрю вживую", "t_unwatch": "🙈 больше не смотрю", "t_muted": "🔇 заглушён",
-        "t_unmuted": "🔈 снова отвечаю", "t_appr_on": "✋ подтверждение вкл", "t_appr_off": "✋ подтверждение выкл",
-        "t_night_reply": "☀️ будет отвечать ночью", "t_night_sleep": "🌙 ночью будет спать",
-        "t_deleted": "🗑 удалено у обоих", "t_paused": "⏸ автоответы на паузе", "t_resumed": "▶️ автоответы включены",
-        "t_sending": "📤 отправляю", "t_dropped": "🗑 не отправляю", "t_redo": "🔁 переписываю — придёт новый черновик",
-        "t_tell_ok": "📝 указание для {name} принято — бот выполнит", "t_write_ok": "✎ отправил от тебя: {name}",
-        "t_note_ok": "🧠 память о {name} обновлена",
-        "t_force": "после черновика он написал ещё — бот готовит новый. Отправить этот всё равно: ok! {n}",
-        "use_usage": "use <имя> — accounts покажет список", "no_account": "нет аккаунта «{a}» — accounts",
-        "all_usage": "all <команда>, например all pause", "none_running": "ни один аккаунт не запущен",
-        "no_log": "лога нет ({f}) — бот запущен не через ./run.sh? (под systemd — journalctl)",
-        "log_head": "── лог {a}, последние строки: {n} ──",
-        "not_needed": "в боте это не нужно: просто закрой чат. Остановить автоответы — pause",
-        "not_running": "{a} не запущен",
-        "conn_lost": "{a}: соединение оборвалось (перезапускается?) — повтори через пару секунд",
-        "no_answer": "{a} не ответил за {t} с",
-        "unavailable": "{a} сейчас недоступен (не запущен или перезапускается)", "conn_error": "{a}: ошибка связи ({e})",
-        "restarting": "перезапускается — переподключаюсь…", "back_online": "снова на связи", "chat_open": ", чат {c} открыт",
-        "lang_set": "🌐 Язык: русский",
-        "log_title": "📜 <b>Лог {a}</b>", "log_empty": "(пока пусто)",
-        "f_all": "всё", "f_chat": "переписка", "f_err": "ошибки",
-        "b_live": "▶️ Вживую", "b_stop": "⏸ Стоп",
-        "live_on": "🟢 вживую · обновляется раз в {s} с · само остановится через {m} мин",
-        "live_off": "⏹ остановлен", "live_timeout": "⏹ остановлен через {m} мин — ▶️, чтобы продолжить",
-        "t_live_on": "🟢 живой лог включён", "t_live_off": "⏹ живой лог остановлен",
-    },
-}
-MENU = {"en": [("menu", "main menu"), ("status", "bot status"), ("chats", "chats"), ("drafts", "drafts"),
-               ("accounts", "accounts"), ("language", "language"), ("help", "help")],
-        "ru": [("menu", "главное меню"), ("status", "состояние бота"), ("chats", "чаты"), ("drafts", "черновики"),
-               ("accounts", "аккаунты"), ("language", "язык"), ("help", "справка")]}
-LOG_LINES = 25        # строк в экране лога
-LOG_EVERY = 3         # живой лог: раз в столько секунд (чаще Telegram не даёт править одно сообщение)
-LOG_LIVE_MIN = 15     # живой лог сам останавливается через столько минут
-_LOG_TIME = re.compile(r"^\d\d\.\d\d (\d\d:\d\d:\d\d) ")
-_LOG_ERR = re.compile(r"error|ошибк|traceback|exception|не смог|не удалось|не вышло|упал|⚠️|внимание|"
-                      r"warning|\[watchdog\]|не отвечает|timeout|таймаут", re.I)
-
-
-def log_tail(path, filt: str, n: int = LOG_LINES, limit: int = 3300) -> str | None:
-    """Последние строки лога для экрана: фильтр all / chat (← и →) / err; без даты, только время;
-    не длиннее limit символов (сообщение Telegram — до 4096). None — файла нет."""
-    try:
-        with open(path, "rb") as fh:
-            fh.seek(0, 2)
-            size = fh.tell()
-            fh.seek(max(0, size - 256 * 1024))   # хвоста в 256 КБ хватает и с фильтром
-            lines = fh.read().decode("utf-8", errors="replace").splitlines()
-    except OSError:
-        return None
-    if size > 256 * 1024:
-        lines = lines[1:]   # первая строка обрезана посередине
-    if filt == "chat":
-        lines = [x for x in lines if " ← " in x or "] → " in x]
-    elif filt == "err":
-        lines = [x for x in lines if _LOG_ERR.search(x)]
-    out, total = [], 0
-    for line in reversed(lines):
-        line = _LOG_TIME.sub(r"\1 ", line.rstrip())
-        if len(line) > 300:
-            line = line[:299] + "…"
-        if len(out) >= n or total + len(line) + 1 > limit:
-            break
-        out.append(line)
-        total += len(line) + 1
-    return "\n".join(reversed(out))
-
-
-# надписи клавиатуры внизу — на обоих языках: старая клавиатура работает и после смены языка
-KB_TEXT = {T[lg][k]: k[3:] for lg in LANGS for k in ("kb_status", "kb_chats", "kb_drafts", "kb_menu")}
-
-
-def tr(lang: str, key: str, **kw) -> str:
-    text = T.get(lang, T["en"]).get(key) or T["en"].get(key, key)
-    return text.format(**kw) if kw else text
-
-
-def log(*args) -> None:
-    print("[бот управления]", *args, flush=True)
-
-
-def H(text) -> str:
-    return html.escape(str(text if text is not None else ""), quote=False)
-
-
-def short(text: str, n: int) -> str:
-    text = " ".join((text or "").split())
-    return text if len(text) <= n else text[:n - 1] + "…"
-
-
-def chunks(text: str) -> list[str]:
-    """Длинный ответ (history, help) — на несколько сообщений, по границам строк."""
-    out, cur = [], ""
-    for line in (text or "—").split("\n"):
-        while len(line) > CHUNK:
-            if cur:
-                out.append(cur)
-                cur = ""
-            out.append(line[:CHUNK])
-            line = line[CHUNK:]
-        if cur and len(cur) + len(line) + 1 > CHUNK:
-            out.append(cur)
-            cur = line
-        else:
-            cur = f"{cur}\n{line}" if cur else line
-    if cur.strip():
-        out.append(cur)
-    return out or ["—"]
-
-
-def cb(acc: str, act: str, arg="") -> bytes:
-    """callback_data ≤ 64 байт: «u|аккаунт|действие|аргумент»."""
-    return f"u|{acc}|{act}|{arg}".encode()[:64]
-
-
-def btn(text: str, acc: str, act: str, arg="") -> Button:
-    return Button.inline(text, cb(acc, act, arg))
-
-
-async def oneshot(account: str, line: str, timeout: float = 180, lang: str = "en") -> str:
-    """Одна команда аккаунту по отдельному соединению (как ./ub -a <имя> <команда>)."""
-    try:
-        reader, writer = await asyncio.open_unix_connection(str(accounts.control_sock(account)))
-    except OSError:
-        return tr(lang, "not_running", a=account)
-    try:
-        writer.write((json.dumps({"line": line}, ensure_ascii=False) + "\n").encode())
-        await writer.drain()
-        async with asyncio.timeout(timeout):
-            while raw := await reader.readline():
-                try:
-                    obj = json.loads(raw)
-                except ValueError:
-                    continue
-                if obj.get("type") == "result":
-                    return obj.get("text", "")
-        return tr(lang, "conn_lost", a=account)
-    except TimeoutError:
-        return tr(lang, "no_answer", a=account, t=int(timeout))
-    except OSError as exc:
-        return tr(lang, "conn_error", a=account, e=exc)
-    finally:
-        writer.close()
-
-
-async def running() -> list[str]:
-    out = []
-    for name in accounts.list_accounts():
-        try:
-            _, w = await asyncio.open_unix_connection(str(accounts.control_sock(name)))
-            w.close()
-            out.append(name)
-        except OSError:
-            pass
-    return out
-
-
-class Link:
-    """Постоянное соединение с control.sock одного аккаунта — как у ub: команды по очереди,
-    живые сообщения открытого чата — в on_msg. После перезапуска аккаунта подключается заново
-    и снова открывает чат, который был открыт. lang() — язык служебных фраз."""
-
-    def __init__(self, account: str, on_msg, subscribe: bool = False, announce: bool = False, lang=lambda: "en"):
-        self.account, self.on_msg, self.subscribe, self.announce, self.lang = account, on_msg, subscribe, announce, lang
-        self.reader = self.writer = None
-        self.connected = False
-        self.results: asyncio.Queue = asyncio.Queue()
-        self.lock = asyncio.Lock()
-        self.skip = 0
-        self.chat: str | None = None
-        self.chat_id: int | None = None
-        self.closed = False
-        self.task: asyncio.Task | None = None
-
-    def _write(self, obj: dict) -> None:
-        self.writer.write((json.dumps(obj, ensure_ascii=False) + "\n").encode())
-
-    async def _connect(self) -> bool:
-        try:
-            self.reader, self.writer = await asyncio.open_unix_connection(str(accounts.control_sock(self.account)))
-        except OSError:
-            return False
-        if self.subscribe:
-            self._write({"subscribe": ["notify"]})   # уведомления и итоги черновиков — только этому соединению
-        if self.chat_id:
-            self.skip += 1
-            self._write({"line": f"open {self.chat_id}"})
-        self.connected = True
-        return True
-
-    async def start(self) -> bool:
-        ok = await self._connect()
-        self.task = asyncio.create_task(self._loop(ok))
-        return ok
-
-    async def _loop(self, connected: bool) -> None:
-        lost_at = None
-        while not self.closed:
-            if not connected:
-                await asyncio.sleep(3)
-                connected = await self._connect()
-                if connected and lost_at and self.announce:
-                    lg = self.lang()
-                    await self._say(tr(lg, "back_online") + (tr(lg, "chat_open", c=self.chat) if self.chat else ""))
-                    lost_at = None
-                continue
-            try:
-                while raw := await self.reader.readline():
-                    try:
-                        obj = json.loads(raw)
-                    except ValueError:
-                        continue
-                    if obj.get("type") == "result":
-                        if self.skip:
-                            self.skip -= 1
-                            continue
-                        self.chat, self.chat_id = obj.get("chat"), obj.get("chat_id")
-                        self.results.put_nowait(obj.get("text", ""))
-                    elif obj.get("type") == "msg":
-                        try:
-                            await self.on_msg(self.account, obj)
-                        except Exception as exc:  # noqa: BLE001
-                            log(f"не переслал сообщение {self.account}: {exc}")
-            except (OSError, asyncio.IncompleteReadError):
-                pass
-            if self.closed:
-                return
-            connected, self.connected, self.skip = False, False, 0
-            if self.lock.locked():
-                self.results.put_nowait(tr(self.lang(), "conn_lost", a=self.account))
-            if self.announce and not lost_at:
-                lost_at = time.time()
-                await self._say(tr(self.lang(), "restarting"))
-
-    async def _say(self, text: str) -> None:
-        try:
-            await self.on_msg(self.account, {"type": "msg", "kind": "sys", "text": text})
-        except Exception:  # noqa: BLE001
-            pass
-
-    async def request(self, line: str, timeout: float = 180) -> str:
-        async with self.lock:
-            for _ in range(20):          # аккаунт перезапускается — подождём до 10 с
-                if self.connected:
-                    break
-                await asyncio.sleep(0.5)
-            if not self.connected:
-                return tr(self.lang(), "unavailable", a=self.account)
-            while not self.results.empty():
-                self.results.get_nowait()
-            try:
-                self._write({"line": line})
-                await self.writer.drain()
-            except (OSError, AttributeError):
-                return tr(self.lang(), "unavailable", a=self.account)
-            try:
-                return await asyncio.wait_for(self.results.get(), timeout)
-            except asyncio.TimeoutError:
-                return tr(self.lang(), "no_answer", a=self.account, t=int(timeout))
-
-    async def close(self) -> None:
-        self.closed = True
-        if self.task:
-            self.task.cancel()
-        if self.writer:
-            self.writer.close()
 
 
 class ControlBot:
@@ -490,6 +61,7 @@ class ControlBot:
         self.default_lang = default_lang if default_lang in LANGS else "en"
         self.tag = hashlib.sha1(token.encode()).hexdigest()[:10]
         self.bot: TelegramClient | None = None
+        self.chat_pages = {}
         self.sessions: dict[int, dict] = {}       # admin id → {"account", "link"}
         self.pending: dict[int, dict] = {}        # admin id → ждём текст: {"act", "acc", "cid", "name"}
         self.monitor: dict[str, Link] = {}        # аккаунт → соединение для черновиков/уведомлений
@@ -651,31 +223,62 @@ class ControlBot:
     async def menu_view(self, admin: int) -> tuple[str, list]:
         t = lambda k, **kw: self.t(admin, k, **kw)  # noqa: E731
         acc = await self.acc_of(admin)
-        sm = await self.data(admin, acc, "__summary")
+        sm = await self.data(admin, acc, "__panel")
         if not isinstance(sm, dict) or "error" in sm:
             rows = [[btn(t("b_refresh"), acc, "menu"), btn(t("b_lang"), acc, "lang")]]
             if self.multi():
                 rows.insert(0, [btn(t("b_accounts"), acc, "accs")])
             return f"⚠️ <b>{H(acc)}</b>: {H(sm.get('error') if isinstance(sm, dict) else sm)}", rows
-        lines = [f"🤖 <b>{H(sm['me'])}</b>" + (f"  ·  <code>{H(acc)}</code>" if self.multi() else ""),
-                 self.state_line(admin, sm) + (f"  ·  {t('thinking', n=sm['thinking'])}" if sm["thinking"] else "")]
-        if sm["drafts"]:
-            lines.append(t("drafts_wait", n=sm["drafts"]))
-        if sm["approve"]:
-            lines.append(t("approve_all"))
-        if sm["sleep_on"]:
-            lines.append(t("sleep", s=H(sm["sleep_span"])))
-        if sm["anon"]:
-            lines.append(t("anon", a=H(sm["anon"])))
-        drafts = t("b_drafts_n", n=sm["drafts"]) if sm["drafts"] else t("b_drafts")
-        pause = (t("b_resume"), "resume") if sm["paused"] else (t("b_pause"), "pause")
-        rows = [[btn(t("b_status"), acc, "status"), btn(t("b_chats"), acc, "chats", 0)],
-                [btn(drafts, acc, "drafts"), btn(pause[0], acc, pause[1])],
-                [btn(t("b_log"), acc, "logs"), btn(t("b_help"), acc, "help")],
-                [btn(t("b_lang"), acc, "lang"), btn(t("b_refresh"), acc, "menu")]]
-        if self.multi():
-            rows[-1].insert(0, btn(t("b_accounts"), acc, "accs"))
-        return "\n".join(lines), rows
+        return overview(self.lang(admin), acc, sm, self.state_line(admin, sm), self.multi())
+
+    async def tools_view(self, admin, acc):
+        lang = self.lang(admin)
+        sm = await self.data(admin, acc, "__panel")
+        if "error" in sm:
+            return H(sm["error"]), nav(lang, acc, "tools", 0, 1)
+        mode = "test_off" if sm["simulate"] else "test_on"
+        text = f"<b>{label(lang,'tools')}</b>  ·  <code>{H(acc)}</code>\n{self.state_line(admin,sm)}"
+        if sm["simulate"]:
+            text += "  ·  " + label(lang,"test")
+        rows = [[btn(self.t(admin,"b_status"),acc,"status"),btn(self.t(admin,"b_log"),acc,"logs")],
+                [btn("🧪 " + label(lang,mode),acc,mode)],
+                [btn(self.t(admin,"b_lang"),acc,"lang"),btn(self.t(admin,"b_help"),acc,"help")],
+                [btn(self.t(admin,"b_menu"),acc,"menu")]]
+        return text, rows
+
+    async def jobs_view(self, admin, acc, page=0):
+        lang = self.lang(admin)
+        data = await self.data(admin,acc,"__jobs")
+        if isinstance(data,dict):
+            return H(data.get("error")), nav(lang,acc,"jobs",0,1)
+        pages = max(1,(len(data)+4)//5)
+        page = min(page,pages-1)
+        lines = [f"<b>{label(lang,'jobs')}</b>  ·  <code>{H(acc)}</code>  ·  {page+1}/{pages}"]
+        rows = []
+        for item in data[page*5:page*5+5]:
+            kind = item["kind"]
+            who = short(item["who"],36)
+            lines += ["",f"<b>{H(who)}</b>  ·  {label(lang,kind)}"]
+            if kind == "preview":
+                lines.append(H(short(item["name"],240)))
+                continue
+            if kind == "media":
+                mins = max(0,int((item["due"]-time.time()+59)//60))
+                when = label(lang,"later",n=mins) if mins else label(lang,"now")
+                lines.append(f"#{item['id']}  {H(short(item['name'],60))}  ·  {when}")
+                rows.append([btn(f"×  {label(lang,'cancel_job')} #{item['id']}  ·  {short(who,16)}",acc,"dropmedia",item["id"])])
+            else:
+                rows.append([btn(f"×  {label(lang,'stop_chat')}  ·  {short(who,16)}",acc,"stopchat",item["uid"])])
+        if not data:
+            lines += ["",label(lang,"empty")]
+        rows += nav(lang,acc,"jobs",page,pages)
+        return "\n".join(lines),rows
+
+    async def metrics_view(self, admin, acc):
+        data = await self.data(admin,acc,"__metrics")
+        if "error" in data:
+            return H(data["error"]), nav(self.lang(admin),acc,"metrics",0,1)
+        return metrics(self.lang(admin),acc,data)
 
     async def status_view(self, admin: int, acc: str) -> tuple[str, list]:
         """Состояние — из данных (__summary), а не из готового текста userbot: так оно на языке админа."""
@@ -685,7 +288,7 @@ class ControlBot:
             return f"⚠️ {H(sm['error'])}", [[btn(t("b_menu"), acc, "menu")]]
 
         def j(xs) -> str:
-            return H(", ".join(xs)) if xs else "—"
+            return H(short(", ".join(xs), 135)) if xs else "—"
         wl = j(sm["whitelist"]) + (f" + {j(sm['allow_add'])}" if sm["allow_add"] else "") \
             + (f" − {j(sm['allow_del'])}" if sm["allow_del"] else "")
         if sm["sleep_on"]:
@@ -709,8 +312,13 @@ class ControlBot:
             (t("s_hints"), j(sm["hints"])), (t("s_sleep"), H(sleep)), (t("s_approve"), approve),
             (t("s_chatcfg"), str(sm["chat_cfg"])), (t("s_notify"), H(sm["notify"])), (t("s_media"), media),
             (t("s_calls"), H(sm["calls"])), (t("s_thinking"), j(sm["thinking_names"]))]
-        text = f"<b>{self.state_line(admin, sm)}</b>\n" + "\n".join(f"<b>{k}:</b> {v}" for k, v in rows_txt)
-        pause = (t("b_resume"), "resume") if sm["paused"] else (t("b_pause"), "pause")
+        lines = [self.state_line(admin, sm) + ("  ·  " + label(self.lang(admin),"test") if sm.get("simulate") else "")]
+        for i, (k,v) in enumerate(rows_txt):
+            if i in (0,3,8,13):
+                lines.append("")
+            lines.append(f"{k.capitalize()}  ·  {v}")
+        text = "\n".join(lines)
+        pause = (t("b_resume"), "resume") if sm["paused"] else (t("b_pause"), "pauseq")
         return text, [[btn(pause[0], acc, pause[1]), btn(t("b_refresh"), acc, "status")],
                       [btn(t("b_menu"), acc, "menu")]]
 
@@ -719,23 +327,24 @@ class ControlBot:
         d = await self.data(admin, acc, f"__chats {page * PAGE} {PAGE}")
         if "error" in d:
             return f"⚠️ {H(d['error'])}", [[btn(t("b_menu"), acc, "menu")]]
-        rows = []
-        for c in d["items"]:
-            flags = ("✋" if c["draft"] else "") + ("📝" if c["hint"] else "") + ("💭" if c["thinking"] else "") \
-                + ("🔇" if c["muted"] else "")
-            unread = f" ({c['unread']})" if c["unread"] else ""
-            rows.append([btn(short(f"{flags}{c['name']}{unread} — {'→ ' if c['out'] else ''}{c['preview']}", 60),
-                             acc, "chat", c["id"])])
-        nav = []
-        if page > 0:
-            nav.append(btn("◀️", acc, "chats", page - 1))
-        if d["more"]:
-            nav.append(btn("▶️", acc, "chats", page + 1))
-        if nav:
-            rows.append(nav)
-        rows.append([btn(t("b_menu"), acc, "menu"), btn("🔄", acc, "chats", page)])
+        lang = self.lang(admin)
         pages = max(1, (d["total"] + PAGE - 1) // PAGE)
-        return t("chats_title", p=page + 1, n=pages) + "\n" + t("chats_legend"), rows
+        if page >= pages:
+            return await self.chats_view(admin,acc,pages-1)
+        self.chat_pages[admin,acc] = page
+        rows = []
+        lines = [t("chats_title",p=page+1,n=pages) + "  ·  " + H(acc), ""]
+        for i, c in enumerate(d["items"],1):
+            flags = " ".join(icon for flag,icon in (("draft","✋"),("hint","📝"),("thinking","💭"),("muted","🔇")) if c[flag])
+            unread = f"  +{c['unread']}" if c["unread"] else ""
+            lines.append(f"<b>{i}  {H(short(c['name'],30))}</b>{unread}  {flags}".rstrip())
+            lines.append(("→ " if c["out"] else "← ") + H(short(c["preview"],54) or "—"))
+            if i % 2:
+                rows.append([])
+            rows[-1].append(btn(f"{i} · {short(c['name'],15)}{unread}",acc,"chat",c["id"]))
+        lines += ["",label(lang,"conversation" if rows else "no_chats")]
+        rows += nav(lang,acc,"chats",page,pages)
+        return "\n".join(lines),rows
 
     async def chat_view(self, admin: int, acc: str, cid: int, ask_undo: bool = False) -> tuple[str, list]:
         t = lambda k, **kw: self.t(admin, k, **kw)  # noqa: E731
@@ -744,7 +353,7 @@ class ControlBot:
             return f"⚠️ {H(c['error'])}", [[btn(t("b_back_chats"), acc, "chats", 0)]]
         s = self.sessions.get(admin) or {}
         watching = s.get("account") == acc and s.get("link") and s["link"].chat_id == cid
-        lines = [f"👤 <b>{H(c['name'])}</b>"]
+        lines = [f"👤 <b>{H(c['name'])}</b>  ·  <code>{H(acc)}</code>", ""]
         if c["anon"]:
             lines.append(t("c_anon"))
         elif not c["allowed"]:
@@ -782,30 +391,54 @@ class ControlBot:
             rows.append([btn(t("b_night_sleep") if c["sleep_off"] else t("b_night_reply"), acc, "sleep", cid)])
         if c["draft_no"]:
             no = c["draft_no"]
-            rows.insert(0, [Button.inline(t("b_send_n", n=no), f"d|{acc}|ok|{no}".encode()),
-                            Button.inline(t("b_dont_send"), f"d|{acc}|no|{no}".encode())])
-        rows.append([btn(t("b_back_chats"), acc, "chats", 0), btn("🔄", acc, "chat", cid)])
+            rows.insert(0, [btn(f"{label(self.lang(admin), 'inbox')} · #{no}", acc, "draft", no)])
+        rows.append([btn(t("b_back_chats"), acc, "chats", self.chat_pages.get((admin,acc),0)), btn(t("b_menu"), acc, "menu")])
         return "\n".join(lines), rows
 
-    async def drafts_view(self, admin: int, acc: str) -> tuple[str, list]:
-        t = lambda k, **kw: self.t(admin, k, **kw)  # noqa: E731
+    async def drafts_view(self, admin, acc, page=0, selected=None):
+        lang = self.lang(admin)
         ds = await self.data(admin, acc, "__drafts")
         if isinstance(ds, dict):
-            return f"⚠️ {H(ds.get('error'))}", [[btn(t("b_menu"), acc, "menu")]]
-        if not ds:
-            return t("d_none"), [[btn(t("b_menu"), acc, "menu"), btn("🔄", acc, "drafts")]]
-        lines, rows = [t("d_title")], []
-        for d in ds[:8]:
-            media = f" + {', '.join(d['media'])}" if d["media"] else ""
-            lines.append("\n" + t("d_item", no=d["no"], who=H(d["who"]), age=d["age_min"])
-                         + f"\n{H(short(d['text'], 300))}{H(media)}")
+            return H(ds.get("error")), nav(lang,acc,"drafts",0,1)
+        if selected is not None:
+            found = next(((i,d) for i,d in enumerate(ds) if d["no"] == selected),None)
+            if not found:
+                return label(lang,"gone"),nav(lang,acc,"drafts",0,1)
+            i,d = found
+            status = d.get("status","pending")
+            body = d["text"] or "—"
+            lines = [f"<b>#{selected}  ·  {H(short(d['who'],48))}</b>  ·  <code>{H(acc)}</code>",
+                     label(lang,status), "", H(body[:1500] + ("…" if len(body)>1500 else ""))]
+            if d["media"]:
+                lines.append("📎 " + H(short(", ".join(d["media"]),180)))
+            rows = []
+            if len(body)>1500:
+                rows.append([btn(label(lang,"detail"),acc,"draftfull",selected)])
+            if status != "sending":
+                if status=="failed":
+                    lines += ["","⚠️ " + label(lang,"retry_info")]
+                    rows.append([btn(self.t(admin,"b_hist"),acc,"hist",d["chat_id"])])
+                send = label(lang,"retry") if status == "failed" else self.t(admin,"b_card_send")
+                rows += [[btn(send,acc,"retry" if status=="failed" else "approve",selected),
+                          btn(label(lang,"edit"),acc,"editdraft",selected)],
+                         [btn(self.t(admin,"b_card_redo"),acc,"rewrite",selected),
+                          btn(self.t(admin,"b_card_no"),acc,"reject",selected)]]
+            rows.append([btn(label(lang,"back"),acc,"drafts",i//5),btn(self.t(admin,"b_refresh"),acc,"draft",selected)])
+            return "\n".join(lines),rows
+        pages=max(1,(len(ds)+4)//5)
+        page=min(page,pages-1)
+        lines=[self.t(admin,"d_title" if ds else "d_none") + f"  ·  <code>{H(acc)}</code>  ·  {page+1}/{pages}"]
+        rows=[]
+        for d in ds[page*5:page*5+5]:
             no = d["no"]
-            rows.append([Button.inline(f"✅ #{no}", f"d|{acc}|ok|{no}".encode()),
-                         Button.inline(f"🔁 #{no}", f"d|{acc}|redo|{no}".encode()),
-                         Button.inline(f"❌ #{no}", f"d|{acc}|no|{no}".encode())])
-        rows.append([btn(t("b_menu"), acc, "menu"), btn("🔄", acc, "drafts")])
-        lines.append("\n" + t("d_legend"))
-        return "\n".join(lines), rows
+            status = d.get("status","pending")
+            who = short(d["who"],32)
+            lines += ["",self.t(admin,"d_item",no=no,who=H(who),age=d["age_min"]),
+                      H(short(d["text"] or ", ".join(d["media"]),120) or "—")]
+            rows.append([btn(f"#{no}  {short(who,18)}  ·  {label(lang,status)}",acc,"draft",no)])
+        if rows:
+            lines += ["",label(lang,"review")]
+        return "\n".join(lines),rows+nav(lang,acc,"drafts",page,pages)
 
     async def accounts_view(self, admin: int) -> tuple[str, list]:
         on, cur = set(await running()), await self.acc_of(admin)
@@ -889,9 +522,10 @@ class ControlBot:
         return "\n\n".join(parts)
 
     def card_buttons(self, admin: int, acc: str, no: int) -> list:
-        return [[Button.inline(self.t(admin, "b_card_send"), f"d|{acc}|ok|{no}".encode()),
-                 Button.inline(self.t(admin, "b_card_redo"), f"d|{acc}|redo|{no}".encode())],
-                [Button.inline(self.t(admin, "b_card_no"), f"d|{acc}|no|{no}".encode())]]
+        return [[styled_button(self.t(admin, "b_card_send"), f"d|{acc}|ok|{no}".encode(), "success"),
+                 btn(label(self.lang(admin),"edit"),acc,"editdraft",no)],
+                [styled_button(self.t(admin, "b_card_redo"), f"d|{acc}|redo|{no}".encode()),
+                 styled_button(self.t(admin, "b_card_no"), f"d|{acc}|no|{no}".encode(), "danger")]]
 
     async def screen(self, admin: int, name: str, event, edit: bool) -> None:
         acc = await self.acc_of(admin)
@@ -1009,6 +643,8 @@ class ControlBot:
         key = {"ok": "t_sending", "edit": "t_sending", "no": "t_dropped", "redo": "t_redo", "undo!": "t_deleted",
                "mute": "t_muted", "unmute": "t_unmuted", "tell": "t_tell_ok", "write": "t_write_ok",
                "note": "t_note_ok", "pause": "t_paused", "resume": "t_resumed"}
+        if act == "ok" and "частичную отправку" in res:
+            return label(self.lang(admin),"sent_check")
         if act == "ok" and "ok!" in res:
             return self.t(admin, "t_force", n=kw.get("n", ""))
         if act in icon and res.startswith(icon[act]):
@@ -1033,7 +669,8 @@ class ControlBot:
             self.pending.pop(admin, None)
             await self.screen(admin, KB_TEXT[text], event, edit=False)
             return
-        if text.startswith("/"):   # /status, /tell@имябота … → status, tell …
+        if text.startswith("/"):
+            self.pending.pop(admin, None)
             first, _, rest = text[1:].partition(" ")
             text = (first.split("@", 1)[0] + (" " + rest if rest else "")).strip()
             if not text:
@@ -1043,6 +680,13 @@ class ControlBot:
             await self.send(admin, self.t(admin, "t_cancelled" if self.pending.pop(admin, None) else "t_nothing"))
             return
         wait = self.pending.pop(admin, None)
+        if low in ("menu","меню","start","panic","pause","resume","queue","stats","drafts","chats","status","accounts","help","tools","language","logs","ls"):
+            wait = None
+        if wait and wait["act"] == "edit":
+            res = await self.run_on(admin, wait["acc"], f"edit {wait['cid']} {text}")
+            await self.send(admin, self.toast(admin, "edit", res, n=wait["cid"]),
+                            [[btn(self.t(admin,"b_drafts"), wait["acc"], "drafts")]])
+            return
         if wait:                       # после «Указание» / «Написать» / «Память» — это и есть текст
             res = await self.run_on(admin, wait["acc"], f"{wait['act']} {wait['cid']} {text}")
             await self.send(admin, self.tag_acc(wait["acc"]) + self.toast(admin, wait["act"], res, name=wait["name"]),
@@ -1068,6 +712,12 @@ class ControlBot:
             if live and sent:
                 await self.start_live(admin, acc, "all", sent[0].id)
             return
+        if low in ("queue", "stats", "tools"):
+            acc = await self.acc_of(admin)
+            view = {"queue": self.jobs_view, "stats": self.metrics_view, "tools": self.tools_view}[low]
+            text, rows = await view(admin, acc)
+            await self.show(event, text, rows, edit=False)
+            return
         if low in ("menu", "меню", "status", "chats", "drafts", "accounts", "ls"):
             await self.screen(admin, {"меню": "menu", "ls": "chats"}.get(low, low), event, edit=False)
             return
@@ -1084,6 +734,7 @@ class ControlBot:
             await event.answer("⛔")
             return
         admin = event.sender_id
+        self.pending.pop(admin, None)
         parts = event.data.decode(errors="replace").split("|")
         try:
             if parts[0] == "d" and len(parts) == 4:     # кнопки черновика
@@ -1131,8 +782,71 @@ class ControlBot:
             return
         if acc != s["account"] and act not in ("chat", "chats"):
             await self.use(admin, acc)   # кнопка из экрана другого аккаунта — переходим в него
+        lang = self.lang(admin)
+        number = int(arg) if arg.isdigit() else 0
         views = {"menu": lambda: self.menu_view(admin), "status": lambda: self.status_view(admin, acc),
-                 "drafts": lambda: self.drafts_view(admin, acc), "accs": lambda: self.accounts_view(admin)}
+                 "drafts": lambda: self.drafts_view(admin, acc, number), "accs": lambda: self.accounts_view(admin),
+                 "draft": lambda: self.drafts_view(admin, acc, selected=number),
+                 "metrics": lambda: self.metrics_view(admin, acc), "jobs": lambda: self.jobs_view(admin, acc, number),
+                 "tools": lambda: self.tools_view(admin, acc)}
+        if act in ("pauseq", "test_on", "test_off"):
+            await event.answer()
+            title = self.t(admin, "b_pause") if act=="pauseq" else label(lang,act)
+            hint = {"pauseq":"pause_info", "test_on":"test_info", "test_off":"live_info"}[act]
+            text = f"<b>{title}</b>  ·  <code>{H(acc)}</code>\n\n{label(lang,hint)}\n{label(lang,'clear_info')}"
+            action = {"pauseq":"pause","test_on":"simon","test_off":"simoff"}[act]
+            rows = [[btn(title,acc,action)], [btn(self.t(admin,"b_cancel"),acc,"menu")]]
+            await self.show(event,text,rows,edit=True)
+            return
+        if act in ("simon", "simoff"):
+            res = await self.run_on(admin,acc,"simulate " + ("on" if act=="simon" else "off"))
+            await event.answer("" if res.startswith("симуляция") else short(res,180))
+            text,rows = await self.menu_view(admin)
+            await self.show(event,text,rows,edit=True)
+            return
+        if act in ("dropmedia","stopchat") and number:
+            await event.answer()
+            jobs = await self.data(admin,acc,"__jobs")
+            job = next((j for j in jobs if (j.get("id")==number if act=="dropmedia" else j["uid"]==number and j["kind"] not in ("media","preview"))),None) if isinstance(jobs,list) else None
+            if not job:
+                text,rows = await self.jobs_view(admin,acc)
+                await self.show(event,text,rows,edit=True)
+                return
+            question = label(lang,"ask_media") if act=="dropmedia" else label(lang,"ask_stop")
+            action = "drop!" if act=="dropmedia" else "stop!"
+            yes = label(lang,"cancel_job" if act=="dropmedia" else "stop_chat")
+            text = f"<b>{H(job['who'])}</b>  ·  <code>{H(acc)}</code>\n{H(job.get('name',''))}\n{question}"
+            rows = [[btn(yes,acc,action,number)],[btn(label(lang,"back"),acc,"jobs")]]
+            await self.show(event,text,rows,edit=True)
+            return
+        if act in ("drop!","stop!") and number:
+            cmd = f"cancel media {number}" if act=="drop!" else f"cancel {number}"
+            res = await self.run_on(admin,acc,cmd)
+            await event.answer(label(lang,"updated") if res.startswith(("задачи чата", "отложенная отправка отменена")) else short(res,180))
+            text,rows = await self.jobs_view(admin,acc)
+            await self.show(event,text,rows,edit=True)
+            return
+        if act in ("editdraft","draftfull") and number:
+            data = await self.data(admin,acc,"__drafts")
+            d = next((d for d in data if d["no"]==number),None) if isinstance(data,list) else None
+            if not d or (act=="editdraft" and d.get("status")=="sending"):
+                await event.answer(label(lang,"gone"))
+                return
+            await event.answer()
+            if act=="draftfull":
+                await self.send(admin,d["text"])
+                return
+            self.pending[admin] = {"act":"edit", "cid":number, "acc":acc, "name":d["who"]}
+            text = f"<b>#{number} · {H(d['who'])}</b>\n\n{label(lang,'edit_hint')}"
+            await self.send(admin,text,[[btn(self.t(admin,"b_cancel"),acc,"cancel",number)]],html_mode=True)
+            return
+        if act in ("approve","rewrite","reject","retry") and number:
+            operation = {"approve":"ok","rewrite":"redo","reject":"no","retry":"ok!"}[act]
+            res = await self.run_on(admin,acc,f"{operation} {number}")
+            await event.answer(short(self.toast(admin,operation.rstrip("!"),res,n=number),180))
+            text,rows = await self.drafts_view(admin,acc,selected=number if act in ("approve","retry") else None)
+            await self.show(event,text,rows,edit=True)
+            return
         if act in views:
             await event.answer()
             text, rows = await views[act]()
@@ -1174,7 +888,7 @@ class ControlBot:
             return
         if act == "help":
             await event.answer()
-            await self.send(admin, await self.handle_line(admin, "help"))
+            await self.send(admin, self.t(admin,"help"), [[btn(self.t(admin,"b_menu"),acc,"menu")]])
             return
         if act == "chat":
             await event.answer()

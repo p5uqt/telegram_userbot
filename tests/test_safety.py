@@ -1,0 +1,340 @@
+"""Изолированные сценарии с настоящими файлами и подменённым Telegram."""
+
+import asyncio
+import io
+import os
+import tempfile
+import time
+import unittest
+from contextlib import nullcontext
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock, Mock, patch
+
+from telethon.tl.types import User
+
+from bot import (
+    commands,
+    delivery,
+    drafts,
+    handlers,
+    llm,
+    memory,
+    monitor,
+    mymedia,
+    operations,
+    outbox,
+    privacy,
+    prompt,
+    recognize,
+    responder,
+    shared,
+    store,
+)
+from bot.stamp import Stamped
+
+
+class Safety(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        for obj, attr, value in (
+            (store, "STATE_FILE", self.root / "state.json"),
+            (memory, "CONTACTS_DIR", self.root / "contacts"),
+            (memory, "RETENTION_DAYS", 0),
+            (recognize, "VOICE_CACHE_FILE", self.root / "voice.json"),
+            (recognize, "voice_cache", {}),
+            (monitor, "DB", self.root / "events.db"),
+            (memory, "contact_profiles", {}),
+            (memory, "contact_owner", {}),
+        ):
+            self.enterContext(patch.object(obj, attr, value))
+        self.enterContext(patch.dict(store.state, store.load_state(), clear=True))
+        self.enterContext(patch.dict(store.CFG, anon_bot="", notify="off"))
+        self.uid = 123456
+        self.user = User(id=self.uid, first_name="Alex")
+        self.client = Mock()
+        self.client.action.return_value = nullcontext()
+        self.client.send_message = AsyncMock(return_value=NS(id=91))
+        self.client.send_read_acknowledge = AsyncMock()
+        self.enterContext(patch.object(shared._ClientRef, "_real", self.client))
+        self.enterContext(patch.object(handlers, "schedule_contact_sync"))
+        self.enterContext(patch.dict(shared.last_incoming, clear=True))
+        self.enterContext(patch.dict(store.sent_log, clear=True))
+        self.enterContext(patch.dict(shared.workers, clear=True))
+        self.enterContext(patch.dict(responder._recheck, clear=True))
+        self.enterContext(patch.dict(delivery.pending, clear=True))
+
+    def draft(self):
+        item = dict(
+            no=1,
+            chat_id=self.uid,
+            who="Alex",
+            name="Alex",
+            anon=False,
+            english=False,
+            reply="test",
+            acts=[],
+            now_media=False,
+            created=time.time(),
+        )
+        store.state["drafts"].append(item)
+        return item
+
+    async def test_blocking_commands_stop_work(self):
+        for command in ("deny", "mute", "panic", "pause", "cancel"):
+            with self.subTest(command=command):
+                store.state.update(paused=False, allow_del={}, muted=[])
+                task = shared.workers[self.uid] = asyncio.create_task(asyncio.sleep(3600))
+                retry = responder._recheck[self.uid] = asyncio.create_task(asyncio.sleep(3600))
+                entry = dict(chat_id=self.uid, name="pic", due=time.time() + 3600, who="Alex", id=1)
+                store.state["media_queue"].append(entry)
+                mymedia.schedule_later_media(entry, {"name": "pic"})
+                media = mymedia._media_tasks[f"{self.uid}:pic"]
+                await commands.run_command(command, self.user)
+                await asyncio.gather(task, retry, media, return_exceptions=True)
+                self.assertTrue(all(t.cancelled() for t in (task, retry, media)))
+                self.assertFalse(store.state["media_queue"])
+                self.assertFalse(store.load_state()["media_queue"])
+                self.assertNotIn(f"{self.uid}:pic", mymedia._media_tasks)
+
+    async def test_deny_blocks_media_at_delivery(self):
+        store.state["allow_del"][str(self.uid)] = "Alex"
+        with patch.object(mymedia, "send_media") as send:
+            await mymedia._deliver_media(self.uid, {"name": "pic", "kind": "photo"}, "Alex", None)
+            send.assert_not_awaited()
+
+    async def test_anon_changes_while_typing(self):
+        store.state.update(anon_active=True, anon_partner=1)
+        delivery.partner.set(1)
+
+        async def change(seconds):
+            store.state["anon_partner"] = 2
+
+        with patch.object(asyncio, "sleep", change), self.assertRaises(asyncio.CancelledError):
+            await outbox.send_human(self.uid, "test")
+        self.client.send_message.assert_not_awaited()
+
+    async def test_manual_text_is_exact(self):
+        for text in ("...", "1.\n\n2.\n\n3.\n\n4.\n\n**5**."):
+            self.client.send_message.reset_mock()
+            await outbox.deliver_reply(self.uid, "Alex", text, [], None, False, False, False, raw=True)
+            self.client.send_message.assert_awaited_once_with(self.uid, text, parse_mode=None)
+
+    async def test_double_approval(self):
+        d = self.draft()
+        await drafts.send_draft(d, text="one.")
+        await drafts.send_draft(d, text="two.")
+        self.assertEqual(d["status"], "sending")
+        await asyncio.gather(*delivery.pending[self.uid])
+        self.client.send_message.assert_awaited_once_with(self.uid, "one.", parse_mode=None)
+        self.assertFalse(store.load_state()["drafts"])
+
+    async def test_failed_approval_retry(self):
+        d = self.draft()
+        self.client.send_message.side_effect = RuntimeError("offline")
+        await drafts.send_draft(d, text="edited.")
+        await asyncio.gather(*delivery.pending[self.uid])
+        self.assertEqual(store.load_state()["drafts"][0]["status"], "failed")
+        self.assertIn("ok!", await drafts.send_draft(d))
+        self.client.send_message.side_effect = None
+        await drafts.send_draft(d, force=True)
+        await asyncio.gather(*delivery.pending[self.uid])
+        self.client.send_message.assert_awaited_with(self.uid, "edited.", parse_mode=None)
+        self.assertFalse(store.load_state()["drafts"])
+
+    def test_wrong_chat_never_falls_back(self):
+        self.draft()
+        self.assertIsNone(drafts.find_draft(chat_id=999))
+
+    def test_restart_during_delivery(self):
+        self.draft()["status"] = "sending"
+        store.save_state()
+        self.assertEqual(store.load_state()["drafts"][0]["status"], "failed")
+
+    def test_corrupt_state(self):
+        store.state["muted"] = ["987"]
+        store.save_state()
+        store.STATE_FILE.write_text("{")
+        recovered = store.load_state()
+        self.assertTrue(recovered["paused"])
+        self.assertEqual(recovered["muted"], ["987"])
+        store.STATE_FILE.with_suffix(".json.bak").write_text("[]")
+        with self.assertRaises(RuntimeError):
+            store.load_state()
+
+    def test_same_name_separate_notes(self):
+        for uid, note in ((123, "alpha-note"), (456, "beta-note")):
+            user = User(id=uid, first_name="Alex")
+            data = memory.load_contact(uid)
+            data.update(profile=note, owner=note)
+            memory.save_contact(user, data)
+        content = prompt.build_messages("Alex", [], uid=123)[0]["content"]
+        self.assertIn("alpha-note", content)
+        self.assertNotIn("beta-note", content)
+        self.assertNotIn("alpha-note", memory.profile_block(456))
+
+    async def test_sync_cursor(self):
+        newest = 10
+
+        async def stream(uid, min_id, reverse, limit):
+            ids = list(range(min_id + 1, newest + 1))
+            if not reverse:
+                ids.reverse()
+            for mid in ids[:limit]:
+                yield NS(id=mid)
+
+        self.client.iter_messages = stream
+        with patch.object(memory, "BOOTSTRAP_MESSAGES", 3), patch.object(memory, "_log_line", lambda m: str(m.id)):
+            data = await memory.sync_contact(self.uid, self.user)
+            self.assertEqual(data["log"], ["8", "9", "10"])
+            newest = 17
+            await asyncio.gather(*(memory.sync_contact(self.uid, self.user) for _ in range(2)))
+            self.assertEqual(memory.load_contact(self.uid)["log"], list(map(str, range(8, 18))))
+            self.client.get_messages = AsyncMock(return_value=[NS(id=17)])
+            await operations.purge(self.user)
+            newest = 18
+            data = await memory.sync_contact(self.uid, self.user, full=True)
+            self.assertEqual(data["log"], ["18"])
+
+    async def test_simulation_blocks_delivery(self):
+        await commands.run_command("simulate on")
+        self.assertTrue(store.load_state()["simulate"])
+        with self.assertRaises(asyncio.CancelledError):
+            await outbox.deliver_reply(self.uid, "Alex", "text", [], None, False, False, False)
+        self.assertIn("заблокирована", await drafts.send_draft(self.draft()))
+        self.client.send_message.assert_not_awaited()
+
+    async def test_llm_budget(self):
+        with patch.object(llm, "MAX_CALLS", 1), patch.object(llm, "run_model", return_value="ok") as model:
+            budget = llm.ReplyBudget(self.uid)
+            self.assertEqual(await budget.generate([]), "ok")
+            self.assertEqual(await budget.generate([]), "")
+            model.assert_awaited_once()
+            self.assertFalse(llm.generating)
+
+    async def test_fallback(self):
+        with (
+            patch.dict(store.CFG, engine="openai"),
+            patch.object(llm, "FALLBACK", "other"),
+            patch.object(llm, "run_openai", side_effect=[RuntimeError("offline"), "ok"]) as call,
+        ):
+            self.assertEqual(await llm.run_model([]), "ok")
+            call.assert_awaited_with([], "other")
+
+    async def test_stats(self):
+        with patch.object(monitor, "enabled", True):
+            monitor.event("generation", self.uid, 0.25, 42)
+            self.assertIn("42", await commands.run_command("stats"))
+            self.assertIn(str(self.uid), await commands.run_command("audit"))
+
+    def test_privacy(self):
+        with patch.object(privacy, "MASK", True), patch.object(privacy, "DENY", ("private-token",)):
+            self.assertEqual(privacy.sanitize([{"content": "a@b.com"}])[0]["content"], "[контакт]")
+            with self.assertRaises(PermissionError):
+                privacy.sanitize([{"content": "PRIVATE-token"}])
+        with patch.dict(os.environ, PRIVATE_LOGS="1"):
+            log = io.StringIO()
+            Stamped(log).write("[voice] 123456: secret\nother secret")
+            self.assertNotIn("secret", log.getvalue())
+            self.assertNotIn("123456", log.getvalue())
+
+    async def test_retention(self):
+        data = memory.load_contact(self.uid)
+        data.update(last_id=5, log=["[01.01.20 00:00] #5 user: secret"])
+        memory.save_contact(self.user, data)
+        with patch.dict(os.environ, MEMORY_RETENTION_DAYS="1"):
+            await memory.expire_logs(time.time())
+        self.assertEqual(memory.load_contact(self.uid)["log"], [])
+        self.assertEqual(memory.load_contact(self.uid)["last_id"], 5)
+
+    def test_photo_bound_to_chat(self):
+        with (
+            patch.dict(store.CFG, vision=True, engine="openai"),
+            patch.object(privacy, "NO_IMAGES", False),
+            patch.dict(recognize.photo_cache, {(self.uid, 7): "data:image/jpeg;base64,AAAA"}, clear=True),
+        ):
+            msg = {"role": "user", "content": "[фото#7]"}
+            self.assertIsInstance(prompt._with_photos(msg, self.uid)["content"], list)
+            self.assertIsInstance(prompt._with_photos(msg, self.uid + 1)["content"], str)
+
+    async def test_history_snapshot_avoids_second_fetch(self):
+        data = memory.load_contact(self.uid)
+        data["last_id"] = 100
+        memory.save_contact(self.user, data)
+        with patch.object(memory, "_log_line", lambda m: str(m.id)):
+            data = await memory.sync_contact(
+                self.uid, self.user, snapshot=[NS(id=i) for i in (103, 102, 101, 100)]
+            )
+        self.client.iter_messages.assert_not_called()
+        self.assertEqual(data["log"], ["101", "102", "103"])
+
+    async def test_restore_after_media_ack(self):
+        entry = dict(chat_id=self.uid, name="pic", due=time.time() + 60, who="Alex")
+        store.state["media_queue"].append(entry)
+        mymedia.media_sent_in(self.uid)["pic"] = "sent:888"
+        with patch.object(mymedia, "schedule_later_media") as schedule:
+            await mymedia.restore_media_queue()
+            schedule.assert_not_called()
+        self.assertFalse(store.load_state()["media_queue"])
+        self.assertEqual(mymedia.media_sent_in(self.uid)["pic"], "sent:888")
+
+    async def test_cancel_only_one_item(self):
+        for n in (1, 2):
+            store.state["media_queue"].append(dict(id=n, chat_id=self.uid, name=str(n), due=time.time() + 90))
+        await commands.run_command("cancel media 1")
+        self.assertEqual([e["id"] for e in store.load_state()["media_queue"]], [2])
+
+    async def test_simulate_whole_response(self):
+        await commands.run_command("simulate on")
+        history = ["[01.01 12:00] Alex: какую книгу читаешь?"]
+        with (
+            patch.object(responder.chat_history, "collect_history", return_value=(history, False, history[0], 0)),
+            patch.object(memory, "sync_contact", return_value={}),
+            patch.object(llm, "run_model", return_value="читаю рассказы сейчас"),
+            patch.object(responder, "rate_ok", return_value=True),
+        ):
+            await responder.respond(self.uid, self.user)
+        self.assertIn("симуляция →", await commands.run_command("queue"))
+        self.client.send_message.assert_not_awaited()
+        self.client.send_read_acknowledge.assert_not_awaited()
+        self.client.action.assert_not_called()
+        await commands.run_command("simulate off")
+
+    async def test_manual_takeover_during_typing(self):
+        self.enterContext(patch.object(shared, "manual_during", set()))
+        self.enterContext(patch.dict(handlers._sync_tasks, clear=True))
+        ready = asyncio.Event()
+
+        def typing(*args):
+            ready.set()
+            return nullcontext()
+
+        self.client.action.side_effect = typing
+        with patch.object(outbox, "typing_delay", return_value=30):
+            task = asyncio.create_task(outbox.send_human(self.uid, "test"))
+            shared.workers[self.uid] = task
+            await asyncio.wait_for(ready.wait(), 1)
+            await handlers.on_outgoing(NS(chat_id=self.uid, id=77))
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        handlers.manual_during.discard(self.uid)
+        self.client.send_message.assert_not_awaited()
+
+    async def test_stale_generation_cancelled(self):
+        with (
+            patch.object(handlers, "allowed", return_value=True),
+            patch.object(responder, "worker", new=AsyncMock()),
+        ):
+            task = asyncio.create_task(asyncio.sleep(30))
+            llm.generating.add(task)
+            self.addCleanup(llm.generating.discard, task)
+            shared.workers[self.uid] = task
+            await handlers.on_incoming(
+                NS(get_sender=AsyncMock(return_value=self.user), chat_id=self.uid, raw_text="test")
+            )
+            fresh = shared.workers[self.uid]
+            self.assertIsNot(task, fresh)
+            await fresh
+            self.assertTrue(task.cancelled())

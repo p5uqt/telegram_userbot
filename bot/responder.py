@@ -8,128 +8,62 @@ import time
 
 from telethon.tl.types import User
 
-from .config import ANON_NAME, CFG, MEDIA_KINDS, P
-from .shared import (
-    _reply_group, auto_hints, client, display_name, is_anon_bot, last_incoming, manual_during, notify,
-    owner_hint, owner_hints, spawn, tg, typing_until, worker_started, worker_users, workers,
-)
-from .store import (
-    chat_cfg, chat_limit, chat_read_delay, chat_sleep_until, count_reply, needs_approval, rate_free_at,
-    rate_ok, save_state, state,
-)
 from . import (
-    chat_history, commands, control, drafts, files, llm, memory, mymedia, postprocess, prompt, recognize,
+    chat_history,
+    commands,
+    delivery,
+    drafts,
+    files,
+    llm,
+    memory,
+    monitor,
+    mymedia,
+    postprocess,
+    prompt,
+    recognize,
     talk,
 )
-
-
-def typing_seconds(part: str) -> float:
-    """Сколько живой человек набирал бы это сообщение: длиннее текст — дольше «печатает»."""
-    cps = max(0.5, CFG["typing_cps"]) * random.uniform(0.8, 1.25)
-    return min(CFG["typing_max"], len(part) / cps)
-
-
-def typing_delay(part: str, first: bool, fast: bool = False, thought: float = 0.0) -> float:
-    """Сколько секунд висит «печатает» перед этим сообщением ответа.
-    first — первое сообщение ответа; thought — сколько уже «думали» (модель генерировала, а
-    «печатает» висело) — это время засчитывается в набор первого сообщения.
-    fast — анонимный чат: набор в ANON_TYPING_SPEED раз быстрее. Фиксированные TYPING_*_SECONDS
-    из .env — это твой явный минимум, его fast не трогает."""
-    speed = CFG["anon_typing_speed"] if fast else 1.0
-    floor = CFG["typing_first"] if first else CFG["typing_next"]
-    if floor < 0:   # авто: короткая пауза по длине
-        floor = min(1.5, 0.3 + len(part) / random.uniform(40, 60)) / speed
-    need = typing_seconds(part) / speed
-    if first:
-        need -= thought
-    return max(floor, need)
-
-
-async def send_human(chat_id: int, text: str, fast: bool = False, started: float | None = None) -> None:
-    """Отправить текст «как человек»: каждое сообщение (абзацы через пустую строку, до 4) — после
-    «печатает» по его длине. started — когда начали «думать» над ответом (см. typing_delay).
-    fast — анонимный чат: печатает быстрее и меньше пауза между сообщениями."""
-    # каждое отдельное сообщение — без точки в конце
-    parts = [re.sub(r"\.+$", "", p.strip()) for p in re.split(r"\n\s*\n", text) if p.strip()][:4]
-    parts = [p for p in parts if p]
-    speed = CFG["anon_typing_speed"] if fast else 1.0
-    for i, part in enumerate(parts):
-        thought = time.time() - started if i == 0 and started else 0.0
-        async with client.action(chat_id, "typing"):
-            await asyncio.sleep(typing_delay(part, i == 0, fast, thought))
-        msg = await tg(client.send_message(chat_id, part))
-        control.bot_sent(chat_id, msg)
-        print(f"[{chat_id}] → {part[:120]}")
-        if i < len(parts) - 1:
-            await asyncio.sleep(random.uniform(0.3, 1.2) / speed)
-    save_state()
-
-
-def remember_reply(chat_id: int, text: str) -> None:
-    """Запомнить отправленный ответ для анти-дубля (recent_replies / recent_parts)."""
-    if not text:
-        return
-    postprocess.recent_replies.setdefault(chat_id, []).append(postprocess.norm_reply(text))
-    postprocess.recent_parts.setdefault(chat_id, []).extend(
-        postprocess.norm_reply(p) for p in postprocess._PART_SPLIT.split(text) if postprocess.norm_reply(p))
-    del postprocess.recent_parts[chat_id][:-20]  # помним ~20 последних кусочков своих реплик
-    del postprocess.recent_replies[chat_id][:-6]  # помним последние 6 своих реплик
-
-
-async def deliver_reply(chat_id: int, name: str, reply: str, file_actions: list, caption: str | None,
-                        anon: bool, now_media: bool, english: bool, started: float | None = None,
-                        raw: bool = False) -> bool:
-    """Отправить готовый ответ: текст «как человек» (печатает, опечатки) + файлы/медиа.
-    raw — текст написан тобой (edit черновика): без опечаток и без деления на сообщения.
-    Возвращает, ушло ли хоть что-то. Все сообщения ответа запоминаются для undo."""
-    _reply_group[chat_id] = []
-    sent = False
-    try:
-        if reply:
-            if raw:
-                text, correction = reply, None
-            else:
-                text, correction = postprocess.add_typo(postprocess.split_messages(reply))
-            await send_human(chat_id, text, fast=anon, started=started)
-            if correction:
-                await asyncio.sleep(random.uniform(0.5, 1.5))
-                msg = await tg(client.send_message(chat_id, correction))
-                control.bot_sent(chat_id, msg)
-                save_state()  # иначе после перезапуска «*слово» выглядит как написанное тобой вручную
-            sent = True
-            remember_reply(chat_id, reply)
-            await notify(f"🤖 → {name}:\n{reply}")
-        if file_actions:
-            sent_files = await files.do_file_actions(chat_id, file_actions, name, anon, now=now_media, caption=caption)
-            if sent_files:
-                sent = True
-                if not reply and caption:
-                    remember_reply(chat_id, caption)
-            elif not reply:
-                # весь ответ был тегом файла, а файл не ушёл — без этого собеседник не получит вообще ничего
-                fallback = caption or random.choice(
-                    ["блин, щас не получается скинуть, давай позже", "ой, не отправляется что-то, потом скину"]
-                    if not english else ["ugh it won't send rn, later", "hm it's not sending, i'll send it later"])
-                print(f"[{name}] файл не ушёл, а текста не было — пишу «{fallback}»")
-                await send_human(chat_id, fallback, fast=anon)
-                remember_reply(chat_id, fallback)
-                await notify(f"🤖 → {name}:\n{fallback}")
-                sent = True
-    finally:
-        ids = _reply_group.pop(chat_id, [])
-        if ids:
-            state["last_reply"][str(chat_id)] = ids
-            save_state()
-    if sent:
-        count_reply(chat_id)
-    return sent
+from .config import ANON_NAME, CFG, MEDIA_KINDS, P
+from .outbox import deliver_reply as deliver_reply
+from .outbox import send_human as send_human
+from .outbox import typing_delay as typing_delay
+from .outbox import typing_seconds as typing_seconds
+from .shared import (
+    auto_hints,
+    client,
+    display_name,
+    is_anon_bot,
+    last_incoming,
+    manual_during,
+    notify,
+    owner_hint,
+    owner_hints,
+    spawn,
+    tg,
+    typing_until,
+    worker_started,
+    worker_users,
+    workers,
+)
+from .store import (
+    chat_cfg,
+    chat_limit,
+    chat_read_delay,
+    chat_sleep_until,
+    needs_approval,
+    rate_free_at,
+    rate_ok,
+    state,
+)
 
 
 async def respond(chat_id: int, user: User) -> None:
     anon = is_anon_bot(user)
     if anon and not state.get("anon_active"):
         return
+    delivery.partner.set(state["anon_partner"] if anon else None)
     name = ANON_NAME if anon else display_name(user)
+    snapshot = []
     t0 = time.time()
     hint = owner_hint(chat_id)
     hint_text = hint[0] if hint else ""
@@ -138,12 +72,14 @@ async def respond(chat_id: int, user: User) -> None:
         auto_note = hint[0]
     else:
         auto_note = ""
-    history, manual_recent, last_text, last_manual_ts = await chat_history.collect_history(chat_id, name)
+    history, manual_recent, last_text, last_manual_ts = await chat_history.collect_history(chat_id, name, snapshot=snapshot)
     last_turn = next((t for t in map(talk._history_turn, reversed(history)) if t), None)
     proactive = bool(last_turn and last_turn[0] == "assistant")  # собеседник молчит, пишем первыми
     if proactive and not hint_text and not auto_note:
+        monitor.event("already_answered", chat_id)
         return  # на всё уже ответили
     if manual_recent and not hint_text:
+        monitor.event("manual", chat_id)
         if not anon:
             # его сообщение после твоего иначе так и осталось бы без ответа, если ты ушёл:
             # когда TAKEOVER_MINUTES истекут, проверим ещё раз (ответил сам — бот промолчит)
@@ -160,10 +96,11 @@ async def respond(chat_id: int, user: User) -> None:
         await asyncio.sleep(min(wait + 1, 180))
         if state["paused"] or not state.get("anon_active") or chat_id in manual_during:
             return
-        history, manual_recent, last_text, last_manual_ts = await chat_history.collect_history(chat_id, name)
+        history, manual_recent, last_text, last_manual_ts = await chat_history.collect_history(chat_id, name, snapshot=snapshot)
         if manual_recent:
             return  # ты всё ещё пишешь сам
     if not rate_ok(chat_id, anon):
+        monitor.event("limit", chat_id)
         limit = chat_limit(chat_id, anon)
         at = rate_free_at(chat_id) + random.uniform(30, 120)
         print(f"[{name}] лимит {limit} ответов/час — отвечу в {time.strftime('%H:%M', time.localtime(at))}")
@@ -174,7 +111,7 @@ async def respond(chat_id: int, user: User) -> None:
                          f"{time.strftime('%H:%M', time.localtime(at))}, если не ответишь раньше", important=True)
         return
     _limit_noted.pop(chat_id, None)
-    approval = needs_approval(chat_id)
+    approval = needs_approval(chat_id) or state.get("simulate", False)
     if not approval:   # черновик ещё не одобрен — «прочитано» не ставим, пока ты не решишь
         await tg(client.send_read_acknowledge(chat_id))
     asks_now = re.search(r"\b(?:что|чт[оё]|ч[еёо]|шо)\s+(?:(?:ты|щас|сейчас|там)\s+)*(?:делаешь|делаете|творишь)"
@@ -185,8 +122,9 @@ async def respond(chat_id: int, user: User) -> None:
     cm = chat_cfg(chat_id).get("media")
     mymedia.CHAT_MEDIA.set(set(cm) if cm is not None else None)     # set <кто> media … — свои виды для чата
     if not anon:
-        await memory.sync_contact(chat_id, user)
-    known = bool(memory.contact_profiles.get(name))
+        await memory.sync_contact(chat_id, user, snapshot=snapshot)
+        snapshot.clear()
+    known = bool(memory.contact_profiles.get(chat_id))
     note = " ".join(x for x in (talk.now_context() if asks_now else "", talk.memory_note(history, known), talk.gender_note(last_text), talk.known_facts(history, name),
                                 talk.situation_note(pending, name, history),
                                 talk.stale_note(history),
@@ -233,9 +171,10 @@ async def respond(chat_id: int, user: User) -> None:
             file_actions[:] = acts
         return mymedia.strip_fake_media(text)
 
+    budget = llm.ReplyBudget(chat_id)
     preset = None
     if talk.media_only(pending) and not hint_text:
-        intent = await talk.sticker_intent(history)
+        intent = await talk.sticker_intent(history, chat_id)
         print(f"[{name}] стикер/гифка: «{intent}»")
         if intent in talk.STICKER_SILENT:
             return  # на «ок»/«спасибо»/сердечко или непонятный стикер живой человек часто не отвечает
@@ -257,7 +196,7 @@ async def respond(chat_id: int, user: User) -> None:
     else:
         # с подтверждением «печатает» не показываем: ответ может вообще не уйти
         async with (contextlib.nullcontext() if approval else client.action(chat_id, "typing")):
-            reply = pull(await llm.run_model(prompt.build_messages(name, history, first_extra, note)))
+            reply = pull(await budget.generate(prompt.build_messages(name, history, first_extra, note, uid=chat_id)))
     if state["paused"] or chat_id in manual_during:  # you jumped in meanwhile
         return
     if anon and not state.get("anon_active"):
@@ -272,7 +211,7 @@ async def respond(chat_id: int, user: User) -> None:
         extra = ("Молчать нельзя. Даже если сообщение тупое, короткое, стикер или бред - "
                  "ответь коротко, по-человечески, обычным текстом: отреагируй, подколи "
                  "или переспроси. Не пиши [skip] и никаких служебных пометок.")
-        reply = pull(await llm.run_model(prompt.build_messages(name, history, extra, note)))
+        reply = pull(await budget.generate(prompt.build_messages(name, history, extra, note, uid=chat_id)))
         if state["paused"] or chat_id in manual_during:
             return
         if anon and not state.get("anon_active"):
@@ -313,7 +252,7 @@ async def respond(chat_id: int, user: User) -> None:
     if problem:
         kind, extra = problem
         print(f"[{name}] ответ звучит как бот ({kind}): «{reply}» — переписываю")
-        reply2 = postprocess.humanize(pull(await llm.run_model(prompt.build_messages(name, history, extra, note))))
+        reply2 = postprocess.humanize(pull(await budget.generate(prompt.build_messages(name, history, extra, note, uid=chat_id))))
         if state["paused"] or chat_id in manual_during:
             return
         has_media = any(a[0] == "media" for a in file_actions)
@@ -336,7 +275,7 @@ async def respond(chat_id: int, user: User) -> None:
         extra = (f"Ты уже спрашивал похожее раньше («{dup_q}»), ответ есть в переписке. "
                  "Ответь иначе: отреагируй на его последнее сообщение и, если хочешь, "
                  "спроси что-то НОВОЕ, чего ещё не спрашивал.")
-        reply2 = postprocess.humanize(pull(await llm.run_model(prompt.build_messages(name, history, extra, note))))
+        reply2 = postprocess.humanize(pull(await budget.generate(prompt.build_messages(name, history, extra, note, uid=chat_id))))
         if state["paused"] or chat_id in manual_during:
             return
         if reply2 and not talk.repeats_question(reply2, talk.asked_questions(history)):
@@ -355,7 +294,7 @@ async def respond(chat_id: int, user: User) -> None:
         print(f"[{name}] дубль — переспрашиваю")
         extra = ("Ты уже писал это сообщение. Скажи иначе, другими словами, коротко. "
                  "Без повторов и без служебных пометок.")
-        reply2 = postprocess.humanize(pull(await llm.run_model(prompt.build_messages(name, history, extra, note))))
+        reply2 = postprocess.humanize(pull(await budget.generate(prompt.build_messages(name, history, extra, note, uid=chat_id))))
         if state["paused"] or chat_id in manual_during:
             return
         if not reply2 or postprocess.norm_reply(reply2) in prev:
@@ -438,7 +377,7 @@ async def respond(chat_id: int, user: User) -> None:
             # модель перепутала вид (видео вместо фото) — переспрашиваем, показав только подходящие файлы
             fix = (mymedia.media_ask_note(chat_id, asked, history) + " В прошлый раз ты поставил тег файла не того вида - "
                    "так нельзя.")
-            raw2 = await llm.run_model(prompt.build_messages(name, history, fix, note))
+            raw2 = await budget.generate(prompt.build_messages(name, history, fix, note, uid=chat_id))
             if state["paused"] or chat_id in manual_during:
                 return
             text2, acts2 = files.extract_file_actions(raw2)
@@ -464,7 +403,7 @@ async def respond(chat_id: int, user: User) -> None:
                            "коротко, что щас, чуть позже скинешь.",
             }.get(why_drop, "Сейчас ничего не отправляй: ни фото, ни видео, ни голосовое - и не пиши, что "
                             "отправляешь или скинешь. Просто ответь на его сообщение обычным текстом.")
-            redo = pull(await llm.run_model(prompt.build_messages(name, history, extra, note)))
+            redo = pull(await budget.generate(prompt.build_messages(name, history, extra, note, uid=chat_id)))
             if state["paused"] or chat_id in manual_during:
                 return
             redo = postprocess.humanize(redo)
@@ -500,7 +439,17 @@ async def respond(chat_id: int, user: User) -> None:
         reply = ""
     if not reply and not file_actions:
         return
-    if approval:
+    if prompt.DISCLOSE:
+        reply = ("[Auto reply]" if talk.is_english(history) else "[Автоответ]") + (" " + reply if reply else "")
+    if last_incoming.get(chat_id, 0) > t0 or chat_id in manual_during or state["paused"]:
+        return
+    if state.get("simulate"):
+        from . import operations
+        operations.preview(chat_id, reply or caption, file_actions)
+        if hint == owner_hints.get(chat_id):
+            owner_hints.pop(chat_id, None)
+        return
+    if approval or (files.APPROVE_FILES and any(a[0] != "media" for a in file_actions)):
         # не отправляем: черновик тебе на подтверждение (ok / edit / no / redo)
         await drafts.make_draft(chat_id, user, name, reply, file_actions, caption, bool(hint_text), anon,
                          talk.is_english(history), hint_text)
@@ -518,8 +467,8 @@ async def respond(chat_id: int, user: User) -> None:
         auto_hints.pop(chat_id, None)
     await recognize.burn_ttl(chat_id)
     if not anon:
-        await memory.sync_contact(chat_id, user)
-        memory.schedule_summary(chat_id, user)
+        from . import handlers
+        handlers.schedule_contact_sync(chat_id, delay=2)
 
 
 
@@ -551,7 +500,7 @@ async def worker(chat_id: int, user: User) -> None:
                     time.time() - last_incoming.get(chat_id, 0) < quiet
                     or time.time() < typing_until.get(chat_id, 0)):
                 await asyncio.sleep(0.5)
-            if state["paused"]:
+            if delivery.restricted(chat_id):
                 return
             while commands.RESTART["pending"]:  # ждём перезапуска — новый ответ не начинаем (ответит после)
                 await asyncio.sleep(1)
@@ -562,9 +511,11 @@ async def worker(chat_id: int, user: User) -> None:
                 try:
                     await respond(chat_id, user)
                 finally:
-                    worker_started.pop(chat_id, None)
+                    if workers.get(chat_id) is asyncio.current_task():
+                        worker_started.pop(chat_id, None)
                     await recognize.burn_ttl(chat_id)  # одноразовые, которые модель посмотрела, — сгорают
             except Exception as exc:  # noqa: BLE001
+                monitor.event("reply_error", chat_id)
                 print(f"[{chat_id}] error: {exc}", file=sys.stderr)
                 await notify(f"⚠️ не смог ответить {display_name(user)}: {exc}", important=True)
                 return
@@ -574,6 +525,7 @@ async def worker(chat_id: int, user: User) -> None:
     finally:
         if workers.get(chat_id) is asyncio.current_task():
             workers.pop(chat_id, None)
+            worker_users.pop(chat_id, None)
 
 
 _recheck: dict[int, asyncio.Task] = {}   # chat_id → отложенная перепроверка «не остался ли он без ответа»
@@ -591,7 +543,7 @@ def schedule_recheck(chat_id: int, user: User, at: float, why: str) -> None:
     async def run() -> None:
         await asyncio.sleep(max(1.0, at - time.time()))
         _recheck.pop(chat_id, None)
-        if state["paused"] or str(chat_id) in state["muted"]:
+        if delivery.restricted(chat_id):
             return
         print(f"[{display_name(user)}] {why}: время вышло — проверяю, не остался ли он без ответа")
         kick_worker(chat_id, user)
@@ -601,4 +553,4 @@ def schedule_recheck(chat_id: int, user: User, at: float, why: str) -> None:
 
 def kick_worker(chat_id: int, user: User) -> None:
     if chat_id not in workers:
-        workers[chat_id] = asyncio.create_task(worker(chat_id, user))
+        workers[chat_id] = spawn(worker(chat_id, user))

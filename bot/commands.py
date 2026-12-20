@@ -7,16 +7,62 @@ import time
 
 from telethon.tl.types import User
 
-from .config import ACCOUNT, ANON_NAME, CFG, MEDIA_KINDS, P, PERSONALITY_FILE, PERSONA_FILE, _rel, persona_src
+from . import (
+    app,
+    control,
+    delivery,
+    drafts,
+    handlers,
+    llm,
+    memory,
+    monitor,
+    mymedia,
+    operations,
+    recognize,
+    responder,
+)
+from .config import (
+    ACCOUNT,
+    ANON_NAME,
+    CFG,
+    MEDIA_KINDS,
+    PERSONA_FILE,
+    PERSONALITY_FILE,
+    P,
+    _rel,
+    persona_src,
+)
 from .shared import (
-    CONTROL_CONNS, anon_touch, client, display_name, is_anon_bot, manual_during, notify, owner_hints, rt,
-    spawn, tg, tg_iter, worker_started, worker_users, workers,
+    CONTROL_CONNS,
+    anon_touch,
+    client,
+    display_name,
+    is_anon_bot,
+    manual_during,
+    notify,
+    owner_hints,
+    rt,
+    spawn,
+    tg,
+    tg_iter,
+    worker_started,
+    worker_users,
 )
 from .store import (
-    CHAT_KEYS, SLEEP, _OFF, _ON, allowed, chat_cfg, chat_value_text, is_bot_msg, needs_approval,
-    parse_chat_value, save_state, sleep_until, state,
+    _OFF,
+    _ON,
+    CHAT_KEYS,
+    SLEEP,
+    allowed,
+    chat_cfg,
+    chat_value_text,
+    is_bot_msg,
+    needs_approval,
+    parse_chat_value,
+    save_state,
+    sleep_until,
+    state,
 )
-from . import app, control, drafts, handlers, llm, memory, mymedia, recognize, responder
 
 
 # ── прочее для команд ───────────────────────────────────────────────────────
@@ -142,7 +188,7 @@ async def reset_command(args: list[str], current: User | None) -> str:
 
 # ── команды: общие для ./ub и «Избранного» (.ub ...) ────────────────────
 # (команда, аргументы, описание, только в ub)
-COMMANDS = [
+COMMANDS = operations.COMMANDS + [
     ("help", "[команда]", "эта справка; help <команда> — подробно", False),
     ("status", "", "состояние бота: пауза, белый список, заглушённые, указания", False),
     ("chats", "[n]", "последние личные чаты (по умолчанию 15) с номерами для open", False),
@@ -404,7 +450,7 @@ RESTART_CODE = 75   # run.sh: перезапуск по команде — бе�
 async def restart_when_idle() -> None:
     """Ждём, пока ни один ответ не «думает», и выходим — run.sh / systemd поднимут бота заново."""
     while RESTART["pending"]:
-        if not worker_started:
+        if not worker_started and not any(d.get("status") == "sending" for d in state["drafts"]):
             print("[userbot] перезапуск по команде restart")
             save_state()
             RESTART["exit"] = True
@@ -438,40 +484,74 @@ def _chat_item(u: User, d=None) -> dict:
             "out": bool(last and last.out), "preview": preview}
 
 
+def panel_data() -> dict:
+    """Снимок без сетевых вызовов для главного меню обоих клиентов."""
+    until = sleep_until()
+    a,b = SLEEP or (0,0)
+    return {
+        "account": ACCOUNT, "me": display_name(rt.me) if rt.me else ACCOUNT,
+        "paused": state["paused"], "simulate": state.get("simulate", False),
+        "asleep": bool(until), "sleep_until": time.strftime("%H:%M", time.localtime(until)) if until else "",
+        "approve": bool(state.get("approve_default", CFG["approve"])),
+        "custom_approval": any(v.get("approve") for v in state["chat_cfg"].values()),
+        "takeover": CFG["anon_takeover_min"] if CFG["anon_bot"] else CFG["takeover_min"],
+        "drafts": len(state["drafts"]), "failed": sum(d.get("status") == "failed" for d in state["drafts"]),
+        "thinking": len(worker_started), "media_queue": len(state["media_queue"]),
+        "queue": llm.LLM_QUEUE["waiting"], "anon": CFG["anon_bot"],
+        "sleep_on": bool(SLEEP), "sleep_span": f"{a // 60:02d}:{a % 60:02d}–{b // 60:02d}:{b % 60:02d}" if SLEEP else "",
+    }
+
+
 async def data_command(cmd: str, args: list[str]) -> str:
     """__summary / __chats [сдвиг] [n] / __chat <id> / __drafts — для кнопок бота управления."""
+    if cmd == "__metrics":
+        rows = await monitor.daily()
+        return json.dumps({"error": monitor.error} if monitor.error else
+                          {k: {"n": n, "seconds": sec, "tokens": tokens} for k, n, sec, tokens in rows})
+    if cmd == "__jobs":
+        from .shared import workers
+        jobs = []
+        for uid in sorted(set(workers) | set(responder._recheck) | set(delivery.pending)):
+            kind = "reply" if uid in workers else "recheck" if uid in responder._recheck else "task"
+            jobs.append({"kind": kind, "uid": uid, "who": display_name(worker_users[uid]) if uid in worker_users else str(uid)})
+        for e in state["media_queue"]:
+            jobs.append({"kind": "media", "uid": e["chat_id"], "who": e["who"], "name": e["name"],
+                         "id": e["id"], "due": e["due"]})
+        for uid, text, media in reversed(operations.previews):
+            jobs.append({"kind": "preview", "uid": uid, "who": str(uid), "name": " ".join([text, *media])})
+        return json.dumps(jobs, ensure_ascii=False)
+    if cmd == "__panel":
+        return json.dumps(panel_data(), ensure_ascii=False)
     if cmd == "__summary":
         async def names(ids) -> list[str]:
-            return [await name_of(i) for i in list(ids)]
-        a, b = SLEEP or (0, 0)
-        until = sleep_until()
+            values = list(ids)
+            result = [await name_of(i) for i in values[:12]]
+            if len(values)>12:
+                result.append(f"+{len(values)-12}")
+            return result
         return json.dumps({
-            "account": ACCOUNT, "me": display_name(rt.me) if rt.me else ACCOUNT, "persona": P["name"],
-            "paused": state["paused"], "drafts": len(state["drafts"]),
-            "sleep": sleep_text(), "sleep_on": bool(SLEEP), "asleep": bool(until),
-            "sleep_span": f"{a // 60:02d}:{a % 60:02d}–{b // 60:02d}:{b % 60:02d}" if SLEEP else "",
-            "sleep_until": time.strftime("%H:%M", time.localtime(until)) if until else "",
-            "approve": bool(state.get("approve_default", CFG["approve"])),
+            **panel_data(), "persona": P["name"],
+            "sleep": sleep_text(),
             "approve_chats": await names(k for k, v in list(state["chat_cfg"].items()) if v.get("approve")),
-            "thinking": len(worker_started), "thinking_names": await names(worker_started),
-            "anon": CFG["anon_bot"], "whitelist": sorted(CFG["allow"]),
+            "thinking_names": await names(worker_started),
+            "whitelist": sorted(CFG["allow"]),
             "allow_add": list(state["allow_add"].values()), "allow_del": list(state["allow_del"].values()),
             "non_contacts": CFG["allow_non_contacts"], "muted": await names(state["muted"]),
-            "hints": await names(owner_hints), "queue": llm.LLM_QUEUE["waiting"], "slots": llm.LLM_SLOTS,
-            "media": sorted(mymedia.MEDIA_SEND), "media_self": mymedia.MEDIA_SELF, "media_queue": len(state["media_queue"]),
+            "hints": await names(owner_hints), "slots": llm.LLM_SLOTS,
+            "media": sorted(mymedia.MEDIA_SEND), "media_self": mymedia.MEDIA_SELF,
             "calls": CFG["calls"], "notify": CFG["notify"], "chat_cfg": len(state["chat_cfg"]),
         }, ensure_ascii=False)
     if cmd == "__chats":
         off = int(args[0]) if args and args[0].isdigit() else 0
         n = int(args[1]) if len(args) > 1 and args[1].isdigit() else 8
-        _last_chats.clear()
-        items = []
+        users, items = [], []
         for d in await tg_iter(client.iter_dialogs(limit=80)):
             u = d.entity
             if not isinstance(u, User) or u.is_self or (u.bot and not is_anon_bot(u)):
                 continue
-            _last_chats.append(u)   # номера те же, что в chats: «open 3» работает и после кнопок
+            users.append(u)
             items.append(_chat_item(u, d))
+        _last_chats[:] = users
         return json.dumps({"items": items[off:off + n], "more": len(items) > off + n, "total": len(items)},
                           ensure_ascii=False)
     if cmd == "__chat":
@@ -488,7 +568,8 @@ async def data_command(cmd: str, args: list[str]) -> str:
                            "settings": {k: chat_value_text(k, v) for k, v in cfg.items()}}, ensure_ascii=False)
     if cmd == "__drafts":
         return json.dumps([{"no": d["no"], "who": d["who"], "chat_id": d["chat_id"],
-                            "text": d["reply"] or d.get("caption") or "", "media": [a[1] for a in d["acts"]],
+                            "status": d.get("status", "pending"),
+                            "text": d.get("edit") or d["reply"] or d.get("caption") or "", "media": [a[1] for a in d["acts"]],
                             "age_min": int((time.time() - d["created"]) // 60)} for d in state["drafts"]],
                           ensure_ascii=False)
     return json.dumps({"error": f"нет команды {cmd}"}, ensure_ascii=False)
@@ -509,6 +590,8 @@ async def run_command(line: str, current: User | None = None, console: bool = Fa
     cmd = aliases.get(cmd, cmd)
     if not console and any(c[0] == cmd and c[3] for c in COMMANDS):
         return f"«{cmd}» работает только в ub (./ub в терминале)"
+    if cmd in operations.NAMES:
+        return await operations.run(cmd, args, current)
     if cmd == "help":
         return help_text(args[0].lower() if args else "", console)
     if cmd.startswith("__"):   # служебные команды для бота управления: данные в JSON, в справке их нет
@@ -635,10 +718,8 @@ async def run_command(line: str, current: User | None = None, console: bool = Fa
             return f"✅ {label}: бот ему отвечает" + (" (и снял mute)" if was_muted else "")
         state["allow_add"].pop(uid, None)
         state["allow_del"][uid] = label
+        delivery.cancel(user.id, persist=False)
         save_state()
-        task = workers.pop(user.id, None)
-        if task:
-            task.cancel()
         await drafts.drop_chat_drafts(user.id, "deny")
         return f"⛔ {label}: бот ему больше не отвечает (главнее ALLOW_USERS; вернуть — allow)"
     if cmd == "undo":
@@ -700,7 +781,10 @@ async def run_command(line: str, current: User | None = None, console: bool = Fa
     if cmd in ("pause", "resume"):
         was_paused = state["paused"]
         state["paused"] = cmd == "pause"
-        save_state()
+        if state["paused"]:
+            delivery.stop()
+        else:
+            save_state()
         if cmd == "resume" and was_paused:
             # на паузе входящие вообще не обрабатываются: поднимаем непрочитанное за это время
             # и заново выясняем, идёт ли диалог в анонимном чате (служебные сообщения тоже пропущены)
@@ -727,6 +811,8 @@ async def run_command(line: str, current: User | None = None, console: bool = Fa
             return (f"🗑 {who_name(user)}: указание отменено" if owner_hints.pop(user.id, None)
                     else f"{who_name(user)}: указаний нет")
         state["muted"] = sorted(set(state["muted"]) | {uid}) if cmd == "mute" else [x for x in state["muted"] if x != uid]
+        if cmd == "mute":
+            delivery.cancel(user.id, persist=False)
         save_state()
         if cmd == "mute":
             await drafts.drop_chat_drafts(user.id, "mute")
@@ -787,17 +873,17 @@ async def run_command(line: str, current: User | None = None, console: bool = Fa
         if not rest.strip():
             return f"а что {'сказать' if cmd != 'send' else 'отправить'}? help {cmd}"
         rest = rest.strip() if cmd == "send" else keep_newlines(line, rest.strip())
+        if (state.get("simulate") and cmd != "tell") or (cmd != "write" and delivery.restricted(user.id)):
+            return "отправка запрещена настройками или режимом симуляции"
         if cmd == "tell":
             owner_hints[user.id] = (rest, time.time())
             busy = user.id in worker_started
             responder.kick_worker(user.id, user)
-            if state["paused"]:
-                return (f"📝 {who_name(user)}: «{rest}»\n⏸ бот на паузе — указание не выполнится; "
-                        "сними паузу (resume) и повтори tell")
             return (f"📝 {who_name(user)}: «{rest}»\n"
                     + ("бот сейчас думает — переделает ответ с указанием" if busy else "напишу с учётом этого"))
         if cmd == "write":
-            msg = await tg(client.send_message(user.id, rest))
+            delivery.cancel(user.id)
+            msg = await tg(client.send_message(user.id, rest, parse_mode=None))
             # событий о своих отправках Telegram этому клиенту не шлёт — делаем то же, что
             # on_outgoing для сообщения с телефона: показать в ub, отметить «ты влез», в память
             control.watch_push(user.id, msg)
@@ -815,7 +901,7 @@ async def run_command(line: str, current: User | None = None, console: bool = Fa
         if not it:
             return f"нет медиа «{rest}» — список: media"
         mymedia.media_sent_in(user.id)[it["name"]] = "pending"
-        spawn(send_media_now(user.id, user, it))
+        delivery.track(user.id, spawn(send_media_now(user.id, user, it)))
         return f"📤 {who_name(user)}: отправляю {mymedia.MEDIA_KIND_RU[it['kind']]} {it['name']}"
     return f"не знаю команду «{cmd}» — help"
 

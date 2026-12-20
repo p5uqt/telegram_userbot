@@ -11,6 +11,28 @@ It writes like a real person: short messages, pauses and a "typing…" status, n
 
 ---
 
+## Quick navigation
+
+Run `./ub` and choose an account by number when prompted. The dashboard offers `1` chats, `2` drafts, `3` queue, `4` status, `5` statistics and `6` diagnostics. In a chat list, enter a displayed number to open the conversation, or use `next` and `prev`. Type `0` or `menu` to refresh the dashboard. Use `close` to leave a conversation. Set `NO_COLOR=1` for plain text.
+
+## Delivery controls and diagnostics
+
+Use these commands in `./ub`, Saved Messages with the `.ub` prefix, or the control bot. `./ub all panic` pauses all running accounts. Commands cannot recall a request already accepted by Telegram.
+
+| Command | Effect |
+|---|---|
+| `health`, `stats`, `audit` | Connection and last generation status, 24-hour statistics, or the last 30 SQLite events. The event log stores IDs and timing without message bodies. |
+| `queue`, `cancel @user`, `cancel media 12` | Inspect work, cancel a chat's tasks, or remove a single scheduled attachment. |
+| `panic`, `pause`, `resume` | Pausing stops automatic work and clears scheduled sends. Manual `write` remains available. Resume checks unread chats. |
+| `simulate on`, `simulate off` | Switching cancels current jobs and scheduled media. While enabled, previews appear in `queue`. Model requests, memory sync and control messages remain active. |
+| `purge @user yes` | Erase local contact memory, archives, drafts, cached data and audit events. Older messages stay excluded from future syncs. Telegram history, process logs and external copies remain. |
+
+If delivery fails, check for partial delivery before retrying with `ok! N`. In an open chat, approvals without a number stay in that chat. If state recovery uses `state.json.bak`, review permissions and drafts before resuming. The media queue is discarded on recovery. Startup stops if both copies are unreadable.
+
+See [.env.example](.env.example) for model budgets, same-server fallback, optional file approval, automatic reply labels, log masking, request filters and retention. Contact masking is heuristic. Memory retention affects transcript lines, not summaries. Cache expiry only removes converted copies. The generation budget covers text and queue time. In-flight HTTP requests may finish after cancellation.
+
+Run `python -m unittest discover` for offline tests. CI uses `requirements-test.txt`. The optional `requirements.lock` is a Linux Python 3.14 environment snapshot.
+
 ## Features
 
 - **Two modes**
@@ -537,18 +559,16 @@ username can be changed or taken) and run `all restart`.
 After **Start** you get buttons at the bottom of the screen: **📊 Status · 💬 Chats · ✋ Drafts · ☰ Menu**
 (the bot is in English by default; Russian — 🌐 in the menu):
 
-- **☰ Menu** — what's going on (running / paused / asleep, how many drafts wait) and buttons: status,
-  chats, drafts, pause, log, help, accounts.
-- **💬 Chats** — people as buttons (8 per page, ◀️ ▶️ to flip; ✋ draft · 📝 instruction · 💭 thinking ·
-  🔇 muted). Tap a person for the **chat card**: 📜 history · 👁 live · 💡 instruction · ✍️ write ·
-  🧠 memory · 🗑 delete reply (asks for confirmation) · 🔇 mute · ✋ approval · 🌙 sleep.
-  After "💡 instruction" / "✍️ write" / "🧠 memory" the bot asks for the text — your next message is it.
-- **✋ Drafts** — all pending ones with ✅ / 🔁 / ❌ buttons.
+- **☰ Menu** shows your account, mode, approval and manual takeover settings, and task counts.
+- **💬 Chats** shows eight conversations per page. Choose a name to see the chat controls. Write sends the next message directly. Instruction asks the model to compose a reply.
+- **📥 Drafts** shows five items per page. Open a draft to send, edit, regenerate or reject it. Editing sends your next message directly with the existing attachments.
+- **⏳ Queue** (`/queue`) shows tasks, scheduled media and simulation previews. Confirm before cancelling from the menu.
+- **📈 Statistics** (`/stats`) covers the last 24 hours. **⚙️ Controls** (`/tools`) includes status, logs, simulation, help and language.
 - **📜 Log** — the last log lines with filters: all / chats (`←` `→`) / errors. **▶️ Live** — the same
   message updates itself every 3 seconds without sending new ones; ⏸ Stop to stop, it stops on its own after
   15 minutes. As text: `logs`, `logs live`, `logs 100`. Needs `./run.sh` (log in a file); under systemd the
   log goes to the journal — `journalctl --user -u userbot -f`.
-- **🌐 Language** — English (default, `CONTROL_BOT_LANG`) or Russian: menu → 🌐 or `/language`. Each admin
+- **🌐 Language** — English (default, `CONTROL_BOT_LANG`) or Russian: menu → controls → 🌐 or `/language`. Each admin
   has their own, and it's saved. Telegram shows the "/" command menu in your client's language.
   The output of typed commands (`history`, `note`…) is always in Russian — it's written by the userbot itself.
 

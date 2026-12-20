@@ -5,12 +5,19 @@ import time
 
 from telethon.tl.types import User
 
+from . import commands, delivery, handlers, monitor, mymedia, responder
 from .shared import (
-    CONTROL_CONNS, _conn_send, client, last_incoming, notify, owner_hints, push_subscribers, spawn, tg,
+    CONTROL_CONNS,
+    _conn_send,
+    client,
+    last_incoming,
+    notify,
+    owner_hints,
+    push_subscribers,
+    spawn,
+    tg,
 )
 from .store import chat_cfg, save_state, state
-from . import commands, handlers, mymedia, responder
-
 
 # ── черновики на подтверждение (APPROVE=1, approve <кто> on, set <кто> approve on) ────
 # Ответ не уходит сам: карточка черновика приходит в «Избранное» (и в открытые ub). Решаешь ты:
@@ -28,8 +35,7 @@ def find_draft(no: int | None = None, chat_id: int | None = None) -> dict | None
         return next((d for d in ds if d["no"] == no), None)
     if chat_id is not None:
         d = next((d for d in reversed(ds) if d["chat_id"] == chat_id), None)
-        if d:
-            return d
+        return d
     return ds[-1] if ds else None
 
 
@@ -37,8 +43,8 @@ def draft_card(d: dict) -> str:
     no = d["no"]
     head = f"✋ черновик #{no} → {d['who']}" + (f"\n(по твоему указанию: «{d['hint']}»)" if d.get("hint") else "")
     parts = [head]
-    if d["reply"]:
-        parts.append(d["reply"])
+    if d.get("edit") or d["reply"]:
+        parts.append(d.get("edit") or d["reply"])
     for a in d["acts"]:
         if a[0] == "media":
             parts.append(f"+ медиа: {a[1]}" + (f", текст к нему: «{d['caption']}»" if d.get("caption") else ""))
@@ -51,27 +57,30 @@ def draft_card(d: dict) -> str:
 
 
 def draft_short(d: dict) -> str:
-    text = d["reply"] or d.get("caption") or ""
+    text = d.get("edit") or d["reply"] or d.get("caption") or ""
     media = [a[1] for a in d["acts"]]
     age = int((time.time() - d["created"]) // 60)
-    return (f"#{d['no']} → {d['who']} ({age} мин назад): «{' '.join(text.split())[:120]}»"
+    return (f"[{d.get('status', 'pending')}] #{d['no']} → {d['who']} ({age} мин назад): «{' '.join(text.split())[:120]}»"
             + (f" + {', '.join(media)}" if media else ""))
 
 
 async def make_draft(chat_id: int, user: User, name: str, reply: str, acts: list, caption: str | None,
                      now_media: bool, anon: bool, english: bool, hint_text: str) -> None:
-    for old in [d for d in state["drafts"] if d["chat_id"] == chat_id]:
+    for old in [d for d in state["drafts"] if d["chat_id"] == chat_id and d.get("status", "pending") == "pending"]:
         await close_draft(old, f"заменён новым #{state.get('draft_seq', 0) + 1}")
     state["draft_seq"] = state.get("draft_seq", 0) + 1
-    d = {"no": state["draft_seq"], "chat_id": chat_id, "who": commands.who_name(user), "name": name,
+    d = {"status": "pending", "no": state["draft_seq"], "chat_id": chat_id, "who": commands.who_name(user), "name": name,
          "reply": reply, "acts": [list(a) for a in acts], "caption": caption, "now_media": now_media,
          "anon": anon, "anon_partner": state.get("anon_partner") if anon else None, "english": english,
          "hint": hint_text, "created": time.time(), "card": None}
+    state["drafts"].append(d)
+    save_state()
     try:  # всегда в «Избранное», даже при NOTIFY=off: без карточки черновик не одобрить с телефона
         d["card"] = (await tg(client.send_message("me", draft_card(d)[:4000]))).id
     except Exception as exc:  # noqa: BLE001
         print(f"[approve] не смог прислать черновик в «Избранное»: {exc}", file=sys.stderr)
-    state["drafts"].append(d)
+    if d not in state["drafts"]:
+        return
     save_state()
     print(f"[{name}] черновик #{d['no']} ждёт подтверждения: «{reply or caption or ''}»"
           + (f" + {', '.join(a[1] for a in acts)}" if acts else ""))
@@ -107,19 +116,37 @@ async def drop_chat_drafts(chat_id: int, why: str) -> None:
 
 async def send_draft(d: dict, text: str | None = None, force: bool = False) -> str:
     """ok / edit: отправить черновик (или твой текст вместо него) — «как человек», с «печатает»."""
+    if d not in state["drafts"] or d.get("status") == "sending":
+        return "черновик уже обрабатывается или закрыт"
+    if any(other["chat_id"] == d["chat_id"] and other.get("status") == "sending" for other in state["drafts"]):
+        return "в этом чате уже отправляется другой черновик"
+    if delivery.blocked(d["chat_id"]):
+        return "отправка заблокирована"
+    if d.get("status") == "failed" and not force and text is None:
+        return f"проверь чат на частичную отправку, затем ok! {d['no']}"
     if d["anon"] and (not state.get("anon_active") or state.get("anon_partner") != d["anon_partner"]):
         await close_draft(d, "отменён: собеседник в анонимке уже сменился")
         return f"#{d['no']}: собеседник в анонимке уже сменился — черновик удалён"
     if text is None and not force and last_incoming.get(d["chat_id"], 0) > d["created"]:
         return (f"#{d['no']}: после черновика {d['who']} написал ещё — бот уже готовит новый. "
                 f"Отправить этот всё равно: ok! {d['no']}")
-    await close_draft(d, "отправлен" if text is None else "вместо него отправлен твой текст")
-    spawn(_send_draft(d, text))
+    if text is not None:
+        d["edit"] = text
+    d["status"] = "sending"
+    save_state()
+    task = delivery.track(d["chat_id"], spawn(_send_draft(d, d.get("edit"))))
+
+    def interrupted(done):
+        if d in state["drafts"] and d.get("status") == "sending":
+            d["status"] = "failed"
+            save_state()
+    task.add_done_callback(interrupted)
     return f"📤 #{d['no']} → {d['who']}: отправляю" + (" твой текст" if text is not None else "")
 
 
 async def _send_draft(d: dict, text: str | None) -> None:
     chat_id = d["chat_id"]
+    delivery.partner.set(d.get("anon_partner"))
     reply, caption = d["reply"], d.get("caption")
     acts = [tuple(a) for a in d["acts"]]
     if text is not None:
@@ -133,12 +160,22 @@ async def _send_draft(d: dict, text: str | None) -> None:
     mymedia.CHAT_MEDIA.set(set(cm) if cm is not None else None)
     mymedia.MEDIA_LANG.set("en" if d["english"] else "ru")
     try:
+        delivery.check(chat_id)
         await tg(client.send_read_acknowledge(chat_id))
-        await responder.deliver_reply(chat_id, d["name"], reply, acts, caption, d["anon"], d["now_media"],
-                            d["english"], raw=text is not None)
+        delivery.check(chat_id)
+        sent = await responder.deliver_reply(chat_id, d["name"], reply, acts, caption, d["anon"], d["now_media"],
+                            d["english"], raw=text is not None, strict=True)
+        if not sent:
+            raise RuntimeError("ничего не отправлено")
+        monitor.event("draft_sent", chat_id)
+        d["status"] = "sent"
+        await close_draft(d, "отправлен" if text is None else "вместо него отправлен твой текст")
         if not d["anon"]:
             handlers.schedule_contact_sync(chat_id, delay=2)
     except Exception as exc:  # noqa: BLE001
+        d["status"] = "failed"
+        save_state()
+        monitor.event("draft_failed", chat_id)
         print(f"[approve] черновик #{d['no']} не ушёл: {exc}", file=sys.stderr)
         await notify(f"⚠️ черновик #{d['no']} для {d['who']} не ушёл: {exc}", important=True)
 
@@ -167,6 +204,8 @@ async def draft_command(cmd: str, args: list[str], current: User | None, line: s
     d = find_draft(no, current.id if current else None)
     if not d:
         return f"нет черновика #{no}" if no else "черновиков нет"
+    if d.get("status") == "sending":
+        return "черновик уже отправляется, остановить — cancel <кто>"
     rest = commands.keep_newlines(line, " ".join(args).strip()) if line else " ".join(args).strip()
     if cmd in ("ok", "ok!"):
         return await send_draft(d, force=cmd == "ok!")
@@ -184,6 +223,8 @@ async def draft_command(cmd: str, args: list[str], current: User | None, line: s
 
 async def draft_by_reply(d: dict, text: str) -> str:
     """Ты ответил (reply) на карточку черновика в «Избранном»."""
+    if d.get("status") == "sending":
+        return "черновик уже отправляется"
     low = text.strip().lower()
     if low in _DRAFT_OK:
         return await send_draft(d)

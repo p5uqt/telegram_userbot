@@ -11,14 +11,39 @@ import time
 from telethon.tl import functions
 from telethon.tl.types import User
 
+from . import (
+    anon,
+    commands,
+    delivery,
+    drafts,
+    llm,
+    memory,
+    monitor,
+    postprocess,
+    recognize,
+    responder,
+    talk,
+)
 from .config import CFG
 from .shared import (
-    anon_touch, auto_hints, client, display_name, is_anon_bot, last_incoming, manual_during, notify, rt,
-    spawn, tg, tg_iter, typing_until, worker_started, worker_users, workers,
+    anon_touch,
+    auto_hints,
+    client,
+    display_name,
+    is_anon_bot,
+    last_incoming,
+    manual_during,
+    notify,
+    rt,
+    spawn,
+    tg,
+    tg_iter,
+    typing_until,
+    worker_started,
+    worker_users,
+    workers,
 )
 from .store import allowed, chat_sleep_until, is_bot_msg, save_state, state
-from . import anon, commands, drafts, memory, postprocess, recognize, responder, talk
-
 
 _stuck_retry: dict[int, float] = {}   # chat_id → last_incoming, на котором ответ уже перезапускали
 
@@ -57,10 +82,10 @@ async def watchdog() -> None:
                 task.cancel()
             user = worker_users.get(chat_id)
             mark = last_incoming.get(chat_id, 0)
-            if user and not state["paused"] and _stuck_retry.get(chat_id) != mark:
+            if user and allowed(user) and not state["paused"] and _stuck_retry.get(chat_id) != mark:
                 _stuck_retry[chat_id] = mark  # одна повторная попытка на одну пачку сообщений
                 workers[chat_id] = spawn(responder.worker(chat_id, user))
-            elif user and not state["paused"]:
+            elif user and allowed(user) and not state["paused"]:
                 await notify(f"⚠️ {display_name(user)}: ответ завис дважды — больше не пробую, ответь сам", important=True)
 
 
@@ -115,6 +140,7 @@ async def on_incoming(event):
     if is_anon_bot(user) and talk.is_anon_system(event.message):
         text = event.raw_text or ""
         if talk.ANON_FOUND_RE.search(text):
+            delivery.cancel(chat_id, persist=False)
             state["anon_partner"], state["anon_active"] = event.id, True
             state["anon_gender"] = None
             postprocess.recent_replies.pop(chat_id, None)  # новый собеседник — забываем старые реплики
@@ -122,12 +148,10 @@ async def on_incoming(event):
             anon_touch("found")
             print("[anon] новый собеседник")
         elif talk.ANON_END_RE.search(text) or talk.ANON_IDLE_RE.search(text):
+            delivery.cancel(chat_id, persist=False)
             ended = bool(talk.ANON_END_RE.search(text)) and state.get("anon_active")
             state["anon_active"] = False
             state["anon_gender"] = None
-            task = workers.pop(chat_id, None)
-            if task:
-                task.cancel()
             if ended:
                 print("[anon] диалог закончен")
                 # "Вы закончили…" = you pressed /stop yourself → don't restart the search
@@ -141,8 +165,12 @@ async def on_incoming(event):
     last_incoming[chat_id] = time.time()
     if rt.anon_chat_id is not None and chat_id == rt.anon_chat_id:
         anon_touch("in")
+    monitor.event("incoming", chat_id)
+    if workers.get(chat_id) in llm.generating:
+        workers.pop(chat_id).cancel()
+        worker_started.pop(chat_id, None)
     if chat_id not in workers:
-        workers[chat_id] = asyncio.create_task(responder.worker(chat_id, user))
+        workers[chat_id] = spawn(responder.worker(chat_id, user))
 
 
 async def on_typing(event):
@@ -157,8 +185,11 @@ _calls: dict[int, asyncio.Task] = {}   # id звонка → задача «сб
 
 async def on_call(update):
     """Входящий звонок: по CALLS — не трогаем / сбрасываем / сбрасываем и пишем «не могу говорить»."""
-    from telethon.tl.types import (InputPhoneCall, PhoneCallDiscardReasonBusy,  # noqa: PLC0415
-                                   PhoneCallRequested)
+    from telethon.tl.types import (  # noqa: PLC0415
+        InputPhoneCall,
+        PhoneCallDiscardReasonBusy,
+        PhoneCallRequested,
+    )
     call = update.phone_call
     if not isinstance(call, PhoneCallRequested):
         task = _calls.pop(getattr(call, "id", 0), None)
@@ -166,7 +197,7 @@ async def on_call(update):
             task.cancel()
             print(f"[call] звонок {call.id}: {type(call).__name__} — не сбрасываю")
         return
-    if CFG["calls"] not in ("decline", "decline_text") or state["paused"] or (rt.me and call.admin_id == rt.me.id):
+    if state.get("simulate") or CFG["calls"] not in ("decline", "decline_text") or state["paused"] or (rt.me and call.admin_id == rt.me.id):
         return
     try:
         user = await tg(client.get_entity(call.admin_id))
@@ -186,6 +217,7 @@ async def on_call(update):
     async def decline() -> None:
         try:
             await asyncio.sleep(wait)
+            delivery.check(user.id)
             # дальше отменять нечего: иначе апдейт «звонок сброшен» о нашем же сбросе мог бы
             # оборвать эту задачу на notify — и «не могу говорить» (decline_text) не ушло бы
             _calls.pop(call.id, None)
@@ -206,7 +238,7 @@ async def on_call(update):
         finally:
             _calls.pop(call.id, None)
 
-    _calls[call.id] = asyncio.create_task(decline())
+    _calls[call.id] = delivery.track(user.id, asyncio.create_task(decline()))
 
 
 async def on_outgoing(event):
@@ -217,7 +249,7 @@ async def on_outgoing(event):
     if rt.anon_chat_id is not None and chat_id == rt.anon_chat_id:
         if (event.raw_text or "").strip().startswith("/"):
             return  # /search, /next, /stop — служебные, не «ты сам влез в диалог»
-    await asyncio.sleep(1)  # let remember_bot_msg run for our own sends
+    await asyncio.sleep(0)  # дать завершиться регистрации отправки
     is_anon = rt.anon_chat_id is not None and chat_id == rt.anon_chat_id
     if is_anon:
         anon_touch("out")
@@ -225,6 +257,7 @@ async def on_outgoing(event):
         if is_anon:
             anon_touch("manual")
         manual_during.add(chat_id)
+        delivery.cancel(chat_id)
         await drafts.drop_chat_drafts(chat_id, "ты написал сам")
         if not (rt.anon_chat_id is not None and chat_id == rt.anon_chat_id):
             schedule_contact_sync(chat_id)
@@ -250,7 +283,7 @@ def schedule_contact_sync(chat_id: int, delay: float = 5) -> None:
         if isinstance(user, User) and not user.bot and (memory.contact_path(user.id).exists() or allowed(user)):
             await memory.sync_contact(chat_id, user)
             memory.schedule_summary(chat_id, user)
-    _sync_tasks[chat_id] = asyncio.create_task(run())
+    _sync_tasks[chat_id] = spawn(run())
 
 
 async def memory_people() -> list[User]:

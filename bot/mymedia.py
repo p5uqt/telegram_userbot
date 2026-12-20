@@ -1,19 +1,18 @@
 """Свои медиа из MEDIA_DIR: какие есть, когда можно, отправка (сразу и отложенно)."""
 import asyncio
 import contextvars
-import os
 import random
 import re
-import subprocess
 import sys
 import time
 from pathlib import Path
 
-from .config import CFG, MEDIA_KINDS, env_float, env_list, env_str, persona_file
+from . import control, delivery, responder, talk
+from .config import CFG, MEDIA_KINDS, env_float, env_list, env_str
+from .media_convert import MEDIA_CACHE as MEDIA_CACHE
+from .media_convert import MEDIA_DIR, _prepare_round, _prepare_voice
 from .shared import CONTROL_CONNS, client, notify, spawn, tg
 from .store import count_reply, remember_bot_msg, save_state, state
-from . import control, responder, talk
-
 
 MEDIA_SEND = {k.strip().lower() for k in env_list("MEDIA_SEND")} & set(MEDIA_KINDS)
 if "all" in {k.strip().lower() for k in env_list("MEDIA_SEND")}:
@@ -27,8 +26,7 @@ def media_send() -> set[str]:
     kinds = CHAT_MEDIA.get()
     return MEDIA_SEND if kinds is None else kinds
 # у своей личности — свои фото/голосовые: media/ ищется так же, как persona.md
-MEDIA_DIR = Path(os.environ.get("MEDIA_DIR") or persona_file("media")).resolve()
-MEDIA_CACHE = MEDIA_DIR / ".cache"
+
 MEDIA_LATER = (env_float("MEDIA_LATER_MIN", 10), env_float("MEDIA_LATER_MAX", 60))  # минуты
 MEDIA_KIND_RU = {"photo": "фото", "video": "видео", "voice": "голосовое", "round": "кружочек"}
 _MEDIA_EXT = {
@@ -186,7 +184,7 @@ def load_media(kinds: set[str] | None = None) -> dict[str, dict]:
             if left == 0:
                 _media_over_limit(kind)
                 break
-            if not f.is_file() or f.name.startswith(".") or f.suffix.lower() not in _MEDIA_EXT[kind]:
+            if not f.is_file() or not f.resolve().is_relative_to(MEDIA_DIR) or f.name.startswith(".") or f.suffix.lower() not in _MEDIA_EXT[kind]:
                 continue
             rel = f.relative_to(MEDIA_DIR).as_posix()
             m = meta.get(rel.lower()) or meta.get(f.name.lower()) or {}
@@ -333,82 +331,6 @@ def media_note(kinds: set[str] | None = None) -> str:
     )
 
 
-def _ffprobe_duration(path: Path) -> float:
-    try:
-        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                            "-of", "default=nw=1:nk=1", str(path)], capture_output=True, text=True, timeout=30)
-        return max(0.0, float(r.stdout.strip() or 0))
-    except Exception:  # noqa: BLE001
-        return 0.0
-
-
-def _cached_convert(src: Path, suffix: str, args: list[str]) -> Path | None:
-    """ffmpeg-конвертация с кэшем в MEDIA_DIR/.cache (пересобирается, если исходник новее)."""
-    MEDIA_CACHE.mkdir(parents=True, exist_ok=True)
-    key = re.sub(r"[^\w.-]+", "_", src.relative_to(MEDIA_DIR).as_posix())
-    out = MEDIA_CACHE / f"{key}{suffix}"
-    if out.exists() and out.stat().st_mtime >= src.stat().st_mtime:
-        return out
-    try:
-        subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(src), *args, str(out)],
-                       check=True, capture_output=True, timeout=300)
-        return out
-    except Exception as exc:  # noqa: BLE001
-        print(f"[медиа] ffmpeg не смог {src.name}: {exc}", file=sys.stderr)
-        out.unlink(missing_ok=True)
-        return None
-
-
-def _waveform(path: Path) -> bytes | None:
-    """Волна голосового (100 столбиков по 5 бит), как рисует сам Telegram."""
-    from telethon.utils import encode_waveform  # noqa: PLC0415
-    try:
-        pcm = subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(path), "-ac", "1",
-                              "-ar", "8000", "-f", "s16le", "-"], capture_output=True, check=True, timeout=60).stdout
-    except Exception:  # noqa: BLE001
-        return None
-    import array  # noqa: PLC0415
-    samples = array.array("h", pcm[: len(pcm) // 2 * 2])
-    if not samples:
-        return None
-    n = 100
-    step = max(1, len(samples) // n)
-    peaks = [max((abs(x) for x in samples[i * step:(i + 1) * step]), default=0) for i in range(n)]
-    top = max(peaks) or 1
-    return encode_waveform(bytes(min(31, p * 31 // top) for p in peaks))
-
-
-def _audio_codec(path: Path) -> str:
-    try:
-        r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
-                            "stream=codec_name", "-of", "default=nw=1:nk=1", str(path)],
-                           capture_output=True, text=True, timeout=30)
-        return r.stdout.strip().lower()
-    except Exception:  # noqa: BLE001
-        return ""
-
-
-def _prepare_voice(src: Path) -> tuple[Path, float, bytes | None] | None:
-    # голосовое в Telegram — это Opus в OGG; .ogg с Vorbis внутри тоже перекодируем
-    native = src.suffix.lower() in (".ogg", ".oga", ".opus") and _audio_codec(src) == "opus"
-    path = src if native else _cached_convert(
-        src, ".ogg", ["-vn", "-ac", "1", "-c:a", "libopus", "-b:a", "48k", "-application", "voip"])
-    if not path:
-        return None
-    return path, _ffprobe_duration(path), _waveform(path)
-
-
-def _prepare_round(src: Path) -> tuple[Path, float] | None:
-    # кружок — квадратное видео до 640px и до 60 сек: обрезаем по центру
-    path = _cached_convert(src, ".mp4", [
-        "-t", "60", "-vf", "crop='min(iw,ih)':'min(iw,ih)',scale=384:384,setsar=1",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "26", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "64k", "-movflags", "+faststart"])
-    if not path:
-        return None
-    return path, _ffprobe_duration(path)
-
-
 async def send_media(chat_id: int, it: dict, caption: str | None = None) -> int | None:
     """Отправить медиа «как человек»: перед голосовым висит «записывает аудио» столько,
     сколько оно длится, перед кружком — «записывает видео»."""
@@ -417,10 +339,12 @@ async def send_media(chat_id: int, it: dict, caption: str | None = None) -> int 
     if kind == "photo":
         async with client.action(chat_id, "photo"):
             await asyncio.sleep(random.uniform(1, 3))
+            delivery.check(chat_id)
             msg = await tg(client.send_file(chat_id, str(src), caption=caption or None), CFG["tg_timeout"] * 3)
     elif kind == "video":
         async with client.action(chat_id, "video"):
             await asyncio.sleep(random.uniform(1, 3))
+            delivery.check(chat_id)
             msg = await tg(client.send_file(chat_id, str(src), supports_streaming=True, caption=caption or None),
                            CFG["tg_timeout"] * 5)
     elif kind == "voice":
@@ -431,6 +355,7 @@ async def send_media(chat_id: int, it: dict, caption: str | None = None) -> int 
         async with client.action(chat_id, "record-audio"):
             await asyncio.sleep(min(300, dur * random.uniform(1.0, 1.15) + random.uniform(0.5, 1.5)))
         async with client.action(chat_id, "audio"):
+            delivery.check(chat_id)
             msg = await tg(client.send_file(
                 chat_id, str(path), voice_note=True,
                 attributes=[DocumentAttributeAudio(duration=int(round(dur)), voice=True, waveform=wave)]),
@@ -443,6 +368,7 @@ async def send_media(chat_id: int, it: dict, caption: str | None = None) -> int 
         async with client.action(chat_id, "record-round"):
             await asyncio.sleep(min(70, dur * random.uniform(1.0, 1.15) + random.uniform(0.5, 1.5)))
         async with client.action(chat_id, "round"):
+            delivery.check(chat_id)
             msg = await tg(client.send_file(
                 chat_id, str(path), video_note=True,
                 attributes=[DocumentAttributeVideo(duration=int(round(dur)), w=384, h=384, round_message=True)]),
@@ -482,7 +408,7 @@ async def _deliver_media(chat_id: int, it: dict, name: str, anon_partner: int | 
                          force: bool = False, caption: str | None = None, count: bool = False) -> None:
     """count — засчитать в лимит ответов в час (отложенное медиа уходит отдельно от ответа)."""
     done = media_sent_in(chat_id)
-    if not force and (state["paused"] or str(chat_id) in state["muted"]):
+    if delivery.blocked(chat_id):
         done.pop(it["name"], None)
         save_state()
         return
@@ -490,7 +416,11 @@ async def _deliver_media(chat_id: int, it: dict, name: str, anon_partner: int | 
         done.pop(it["name"], None)  # иначе «pending» висит до перезапуска
         save_state()
         return  # анонимный собеседник уже сменился
-    msg_id = await send_media(chat_id, it, caption if it["kind"] in ("photo", "video") else None)
+    token = delivery.partner.set(anon_partner)
+    try:
+        msg_id = await send_media(chat_id, it, caption if it["kind"] in ("photo", "video") else None)
+    finally:
+        delivery.partner.reset(token)
     if not msg_id:
         done.pop(it["name"], None)
         save_state()
@@ -517,7 +447,8 @@ async def _deliver_media(chat_id: int, it: dict, name: str, anon_partner: int | 
     if caption and it["kind"] in ("voice", "round"):
         # к голосовому/кружку подпись не цепляют — пишут после, отдельным сообщением
         await asyncio.sleep(random.uniform(1, 3))
-        await responder.send_human(chat_id, caption, fast=anon_partner is not None)
+        if anon_partner is None or (state["anon_active"] and state["anon_partner"] == anon_partner):
+            await responder.send_human(chat_id, caption, fast=anon_partner is not None)
     await notify(f"🖼 → {name}: {MEDIA_KIND_RU[it['kind']]} {it['name']}" + (f"\n{caption}" if caption else ""))
 
 
@@ -553,22 +484,30 @@ async def do_media_action(chat_id: int, ref: str, name: str, anon: bool = False,
     if done.get(it["name"]):
         print(f"[{name}] {it['name']} уже {'в очереди' if done[it['name']] == 'pending' else 'отправлено'} — не дублирую")
         return False
-    anon_partner = state.get("anon_partner") if anon else None
+    delivery.check(chat_id)
+    anon_partner = delivery.partner.get() if anon else None
+    if anon and anon_partner is None:
+        anon_partner = state.get("anon_partner")
     if it["when"] == "now" or now:  # now — ты сам попросил через .ub tell: без оттягивания
         done[it["name"]] = "pending"
-        await asyncio.sleep(random.uniform(1, 4))
-        await _deliver_media(chat_id, it, name, anon_partner, caption=caption)
-        return True
+        try:
+            await asyncio.sleep(random.uniform(1, 4))
+            await _deliver_media(chat_id, it, name, anon_partner, caption=caption)
+            return done.get(it["name"], "").startswith("sent:")
+        finally:
+            if done.get(it["name"]) == "pending":
+                done.pop(it["name"], None)
     lo, hi = sorted(it["delay"])
     wait = random.uniform(lo, hi) * 60
     done[it["name"]] = "pending"
-    entry = {"chat_id": chat_id, "name": it["name"], "due": time.time() + wait,
+    state["media_seq"] = state.get("media_seq", 0) + 1
+    entry = {"id": state["media_seq"], "chat_id": chat_id, "name": it["name"], "due": time.time() + wait,
              "anon_partner": anon_partner, "who": name}
     state["media_queue"].append(entry)
     save_state()
     print(f"[{name}] {it['name']} — потяну время, отправлю через {int(wait // 60)} мин")
-    await notify(f"⏳ {name}: {it['name']} уйдёт через ~{int(wait // 60)} мин")
     schedule_later_media(entry, it)
+    await notify(f"⏳ {name}: {it['name']} уйдёт через ~{int(wait // 60)} мин")
     return True
 
 
@@ -579,15 +518,20 @@ def schedule_later_media(entry: dict, it: dict) -> None:
 
     async def later() -> None:
         try:
+            delivery.partner.set(entry.get("anon_partner"))
             await asyncio.sleep(max(0.0, entry["due"] - time.time()))
+            if entry not in state["media_queue"]:
+                return
             await _deliver_media(chat_id, it, entry["who"], entry.get("anon_partner"), count=True)
         except asyncio.CancelledError:
-            _media_tasks.pop(key, None)
+            if _media_tasks.get(key) is asyncio.current_task():
+                _media_tasks.pop(key, None)
             raise   # остановка бота: запись остаётся в очереди и уйдёт после перезапуска
         except Exception as exc:  # noqa: BLE001
             print(f"[{entry['who']}] отложенное медиа не ушло: {exc}", file=sys.stderr)
             media_sent_in(chat_id).pop(it["name"], None)
-        _media_tasks.pop(key, None)
+        if _media_tasks.get(key) is asyncio.current_task():
+            _media_tasks.pop(key, None)
         _drop_queue_entry(entry)
 
     _media_tasks[key] = spawn(later())
@@ -604,9 +548,16 @@ async def restore_media_queue() -> None:
     Просроченные (бот был выключен) — через пару минут; просроченные больше чем на 3 ч — уже не к месту."""
     now = time.time()
     for entry in list(state["media_queue"]):
+        if "id" not in entry:
+            state["media_seq"] = state.get("media_seq", 0) + 1
+            entry["id"] = state["media_seq"]
+        previous = media_sent_in(entry["chat_id"]).get(entry["name"], "")
+        if previous.startswith("sent:"):
+            state["media_queue"].remove(entry)
+            continue
         it = find_media(entry.get("name", ""), set(MEDIA_KINDS))
         late = now - entry.get("due", 0)
-        if not it or late > 3 * 3600:
+        if not it or late > 3 * 3600 or delivery.blocked(entry["chat_id"]):
             print(f"[медиа] отложенное {entry.get('name')} для {entry.get('who')} — "
                   + ("файла больше нет" if not it else "слишком поздно, не отправляю"))
             media_sent_in(entry["chat_id"]).pop(entry.get("name"), None)

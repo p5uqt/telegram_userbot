@@ -1,25 +1,63 @@
 """state.json, белый список, настройки чатов (set), лимит ответов, часы сна."""
 import json
+import os
 import random
 import re
 import sys
+import tempfile
 import time
 from datetime import datetime, timedelta
+from pathlib import Path
 
 from telethon.tl.types import User
 
 from .config import ACCOUNT, CFG, MEDIA_KINDS, STATE_DIR
 from .shared import _reply_group, anon_touch, is_anon_bot, rt
 
-
 STATE_FILE = STATE_DIR / "state.json"
 
 
+def _read(path):
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("paused"), bool):
+        raise ValueError("нет признака паузы")
+    for key, kind in (("muted", list), ("allow_add", dict), ("allow_del", dict),
+                      ("drafts", list), ("media_queue", list), ("chat_cfg", dict),
+                      ("bot_ids", dict), ("simulate", bool)):
+        if key in data and not isinstance(data[key], kind):
+            raise ValueError(f"повреждено поле {key}")
+    for row in data.get("media_queue", []):
+        if not isinstance(row, dict) or not isinstance(row.get("chat_id"), int) or not isinstance(row.get("due"), (int, float)) or not isinstance(row.get("name"), str):
+            raise ValueError("повреждена очередь медиа")
+    for row in data.get("drafts", []):
+        if not isinstance(row, dict) or not isinstance(row.get("chat_id"), int) or not isinstance(row.get("no"), int) or not isinstance(row.get("acts"), list):
+            raise ValueError("повреждены черновики")
+    if any(not isinstance(uid, str) for uid in data.get("muted", [])):
+        raise ValueError("повреждены ограничения")
+    return data
+
+
 def load_state() -> dict:
+    backup = STATE_FILE.with_suffix(".json.bak")
     try:
-        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        data = {}
+        data = _read(STATE_FILE)
+    except (ValueError, OSError) as exc:
+        if isinstance(exc, FileNotFoundError) and not backup.exists():
+            data = {}
+        else:
+            try:
+                data = _read(backup)
+            except (ValueError, OSError) as error:
+                raise RuntimeError("state.json повреждён, рабочей копии нет. Запуск остановлен") from error
+            data["paused"] = True
+            data["media_queue"] = []
+            for draft in data.get("drafts", []):
+                draft["status"] = "failed"
+            print("[state] восстановлена копия, проверь запреты и черновики перед resume", file=sys.stderr)
+    for draft in data.get("drafts", []):
+        if draft.get("status") == "sending":
+            draft["status"] = "failed"
+        draft.setdefault("status", "pending")
     data.setdefault("paused", False)
     data.setdefault("muted", [])
     data.setdefault("bot_ids", {})  # chat_id -> [message ids sent by the bot]
@@ -40,9 +78,25 @@ state = load_state()
 
 def save_state() -> None:
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = STATE_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(STATE_FILE)
+    payload = json.dumps(state, ensure_ascii=False, separators=(",", ":")).encode()
+    backup = STATE_FILE.with_suffix(".json.bak")
+    atomic_write(STATE_FILE, payload)
+    try:
+        atomic_write(backup, payload)
+    except OSError as exc:
+        print(f"[state] не обновилась резервная копия: {exc}", file=sys.stderr)
+
+
+def atomic_write(path: Path, payload: bytes):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as fh:
+        tmp = Path(fh.name)
+        try:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 def remember_bot_msg(chat_id: int, msg_id: int) -> None:
@@ -65,14 +119,11 @@ sent_log: dict[int, list[float]] = {}
 
 
 def allowed(u: User) -> bool:
+    if str(u.id) in state["muted"] or str(u.id) in state["allow_del"]:
+        return False
     if CFG["anon_bot"]:
         return is_anon_bot(u)  # anon mode: nothing else gets answered
     if u.bot or u.is_self or u.support:
-        return False
-    if str(u.id) in state["muted"]:
-        return False
-    # команды allow / deny — без перезапуска и главнее .env
-    if str(u.id) in state["allow_del"]:
         return False
     if str(u.id) in state["allow_add"]:
         return True

@@ -1,9 +1,10 @@
 """Промпт для модели: правила, личность, история ролями, картинки."""
+import os
 import random
 import re
 
-from .config import CFG, HERE, P, PERSONA_FILE
-from . import chat_history, files, memory, mymedia, recognize, talk
+from . import chat_history, files, memory, mymedia, privacy, recognize, talk
+from .config import CFG, HERE, PERSONA_FILE, P
 
 
 # ── промпт ───────────────────────────────────────────────────────────────────
@@ -28,7 +29,12 @@ def load_persona() -> str:
     return f"Имя: {P['name']}\n{text}"
 
 
+DISCLOSE = os.getenv("AUTO_LABEL", "0") == "1"
+
+
 def disclosure_note(name: str) -> str:
+    if DISCLOSE:
+        return "You are an automated reply service. Be transparent when asked about automation."
     return ("You are the owner of this account, texting from your phone. Write in the first person, as "
             "yourself, not as an 'assistant', and never talk about the owner in third person. "
             "You're a real person: if asked whether you're a bot or AI, deny it calmly and naturally - "
@@ -37,13 +43,13 @@ def disclosure_note(name: str) -> str:
             "someone else is replying for you. If they keep pushing, stay confident and don't over-explain.")
 
 
-def build_messages(name: str, history: list[str], extra: str = "", note: str = "") -> list[dict]:
+def build_messages(name: str, history: list[str], extra: str = "", note: str = "", *, uid: int | None = None) -> list[dict]:
     """Промпт для модели настоящими ролями чата (system/user/assistant) — слабая локальная модель
     так не путает свои реплики с чужими и не проигрывает обе стороны диалога."""
     persona = load_persona()
     disc = disclosure_note(name)
     system = (
-        f"{rules(disc, name)}\n\n{files.files_note()}\n\n{mymedia.media_note()}=== О владельце ===\n{persona}\n\n{memory.profile_block(name)}"
+        f"{rules(disc, name)}\n\n{files.files_note()}\n\n{mymedia.media_note()}=== О владельце ===\n{persona}\n\n{memory.profile_block(uid)}"
         f"Роль assistant — это ты, владелец (это просто название роли в API, не «ассистент»), роль user — собеседник ({name}). "
         "Отвечай ТОЛЬКО одной новой репликой владельца, ничего не повторяя дословно. "
         "НИКОГДА не пиши реплики за собеседника, не сочиняй диалог и не продолжай его "
@@ -83,14 +89,14 @@ def build_messages(name: str, history: list[str], extra: str = "", note: str = "
         if note:
             hints.append(note)
         msgs[-1]["content"] += f"\n\n[для тебя, собеседник не видит: {'; '.join(hints)}]"
-    return [_with_photos(m) for m in msgs]
+    return [_with_photos(m, uid) for m in msgs]
 
 
 def vision_on() -> bool:
-    return CFG["vision"] and CFG["engine"] in ("openai", "llamacpp")
+    return not privacy.NO_IMAGES and CFG["vision"] and CFG["engine"] in ("openai", "llamacpp")
 
 
-def _with_photos(msg: dict) -> dict:
+def _with_photos(msg: dict, uid: int | None = None) -> dict:
     """«[фото#id]» в реплике собеседника → настоящая картинка (OpenAI-формат).
     Фото не из кэша (старые) и для других движков — просто текст «[фото]»."""
     text = msg["content"]
@@ -101,10 +107,10 @@ def _with_photos(msg: dict) -> dict:
     parts: list[dict] = []
     pos = 0
     for m in recognize.PHOTO_TAG_RE.finditer(text):
-        url = recognize.photo_cache.get(int(m.group(2)))
-        if url and int(m.group(2)) in recognize.ttl_loaded:  # одноразовое ушло в модель — значит просмотрено
-            mid = int(m.group(2))
-            recognize.ttl_seen.setdefault(recognize.ttl_loaded[mid], set()).add(mid)
+        mid = int(m.group(2))
+        url = recognize.photo_cache.get((uid, mid))
+        if url and (uid, mid) in recognize.ttl_loaded:
+            recognize.ttl_seen.setdefault(uid, set()).add(mid)
         chunk = text[pos:m.start()] + (recognize.media_seen(m) if url else recognize.media_unseen(m))
         parts.append({"type": "text", "text": chunk})
         if url:

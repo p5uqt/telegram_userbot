@@ -8,25 +8,25 @@ from pathlib import Path
 
 from telethon.tl.types import User
 
-from .config import CFG, STATE_DIR, _rel, env_float
-from .shared import client, display_name, tg_iter
-from .store import is_bot_msg
 from . import commands, llm, mymedia, recognize
-
+from .config import CFG, STATE_DIR, _rel, env_float
+from .shared import client, display_name, spawn
+from .store import is_bot_msg, state
 
 # ── память о собеседниках ────────────────────────────────────────────────────
 # state/contacts/<id>.md: заметка «что я о нём знаю» + полный лог переписки.
 # Только личные чаты (анонимка — каждый раз новый человек, там не нужно).
 CONTACTS_DIR = STATE_DIR / "contacts"
+RETENTION_DAYS = env_float("MEMORY_RETENTION_DAYS", 0)
 SUMMARY_EVERY = int(env_float("MEMORY_SUMMARY_EVERY", 10))  # обновлять заметку каждые N новых сообщений
 # сколько последних сообщений читать при первом знакомстве с чатом; 0 = всю переписку
 BOOTSTRAP_MESSAGES = max(0, int(env_float("MEMORY_BOOTSTRAP_MESSAGES", 400)))
-contact_profiles: dict[str, str] = {}   # display name → заметка (для промпта)
+contact_profiles: dict[int, str] = {}   # Telegram ID → заметка (для промпта)
 _summary_tasks: dict[int, asyncio.Task] = {}
 _META_RE = re.compile(r"<!--\s*last_id=(\d+)\s+summarized_id=(\d+)\s*-->")
 _PROFILE_H, _LOG_H = "## Что я о нём знаю", "## Переписка"
 _OWNER_H = "## От владельца"            # что владелец сказал сам (команда note) — автосводка это не трогает
-contact_owner: dict[str, str] = {}      # display name → «от владельца» (для промпта)
+contact_owner: dict[int, str] = {}      # Telegram ID → «от владельца» (для промпта)
 _memory_locks: dict[int, asyncio.Lock] = {}   # сводка и note не переписывают заметку одновременно
 
 
@@ -38,11 +38,12 @@ def load_contact(uid: int) -> dict:
     data = {"last_id": 0, "summarized_id": 0, "profile": "", "owner": "", "log": []}
     try:
         raw = contact_path(uid).read_text(encoding="utf-8")
-    except OSError:
+    except FileNotFoundError:
         return data
     m = _META_RE.search(raw)
-    if m:
-        data["last_id"], data["summarized_id"] = int(m.group(1)), int(m.group(2))
+    if not m or _LOG_H not in raw:
+        raise ValueError(f"повреждён файл контакта {uid}")
+    data["last_id"], data["summarized_id"] = int(m.group(1)), int(m.group(2))
     head = raw.split(_LOG_H, 1)[0]
     if _PROFILE_H in head:
         data["profile"] = head.split(_PROFILE_H, 1)[1].split(_OWNER_H, 1)[0].strip()
@@ -102,8 +103,8 @@ def save_contact(user: User, data: dict) -> None:
     tmp = contact_path(user.id).with_suffix(".tmp")
     tmp.write_text(body, encoding="utf-8")
     tmp.replace(contact_path(user.id))
-    contact_profiles[display_name(user)] = data["profile"]
-    contact_owner[display_name(user)] = data.get("owner", "")
+    contact_profiles[user.id] = data["profile"]
+    contact_owner[user.id] = data.get("owner", "")
 
 
 def _log_line(m) -> str | None:
@@ -118,19 +119,48 @@ def _log_line(m) -> str | None:
     return f"[{m.date.astimezone().strftime('%d.%m.%y %H:%M')}] #{m.id} {who}: {body}"
 
 
-async def sync_contact(chat_id: int, user: User, full: bool = False) -> dict:
+_sync_locks: dict[int, asyncio.Lock] = {}
+
+
+async def sync_contact(chat_id: int, user: User, full: bool = False, *, snapshot=None) -> dict:
+    async with _sync_locks.setdefault(user.id, asyncio.Lock()):
+        return await _sync_contact(chat_id, user, full, snapshot)
+
+
+async def _sync_contact(chat_id: int, user: User, full: bool, snapshot) -> dict:
     """Дописать в файл собеседника новые сообщения из Telegram. В первый раз — последние
     MEMORY_BOOTSTRAP_MESSAGES (0 = вся переписка). full — перечитать всю переписку заново:
     лог и заметка строятся с нуля (то, что сказал о человеке ты сам, остаётся)."""
     data = load_contact(user.id)
     try:
+        floor = state.get("memory_floor", {}).get(str(user.id), 0)
         first = full or not data["last_id"]
-        kw = {} if first else {"min_id": data["last_id"]}
-        limit = None if full else (BOOTSTRAP_MESSAGES or None)
-        # вся переписка — это тысячи сообщений по 100 за запрос: даём времени с запасом
-        wait = 1800 if (limit is None and first) else CFG["tg_timeout"] * 3
-        msgs = await tg_iter(client.iter_messages(chat_id, limit=limit, **kw), wait)
-        data = load_contact(user.id)  # пока ходили в Telegram, заметку могли поправить (note, сводка)
+        cursor = floor if first else max(floor, data["last_id"])
+        # Только первая загрузка ограничена последними N. Дальше идём от старых к новым.
+        recent = first and not full and BOOTSTRAP_MESSAGES > 0
+        limit = BOOTSTRAP_MESSAGES if recent else None
+        lines = []
+        cutoff = time.time() - RETENTION_DAYS * 86400 if RETENTION_DAYS > 0 else None
+
+        def append(msg):
+            expired = cutoff is not None and msg.date.timestamp() < cutoff
+            lines.append((msg.id, None if expired else _log_line(msg)))
+
+        if not first and snapshot and snapshot[-1].id <= cursor:
+            # История для промпта уже содержит весь диапазон с последней синхронизации.
+            for msg in reversed(snapshot):
+                if msg.id > cursor:
+                    append(msg)
+        else:
+            async with asyncio.timeout(1800 if first else CFG["tg_timeout"] * 3):
+                stream = client.iter_messages(chat_id, min_id=cursor, reverse=not recent, limit=limit)
+                async for msg in stream:
+                    append(msg)
+                    if len(lines) % 100 == 0:
+                        await asyncio.sleep(0)
+            if recent:
+                lines.reverse()
+        data = load_contact(user.id)
         if full:
             async with _memory_locks.setdefault(user.id, asyncio.Lock()):
                 data = load_contact(user.id)
@@ -139,30 +169,30 @@ async def sync_contact(chat_id: int, user: User, full: bool = False) -> dict:
                 if arch.exists():   # архив соберётся заново из той же переписки; старый не удаляем
                     # с датой в имени: повторный full не затирает архив предыдущего
                     arch.replace(arch.with_name(f"{user.id}.{time.strftime('%Y%m%d-%H%M%S')}.md.old"))
-        for m in reversed(msgs):
-            if m.id <= data["last_id"]:
+        for mid, line in lines:
+            if mid <= data["last_id"]:
                 continue
-            line = _log_line(m)
             if line:
                 data["log"].append(line)
                 data["added"] = data.get("added", 0) + 1
-            data["last_id"] = max(data["last_id"], m.id)
-        if msgs or not contact_path(user.id).exists():
+            data["last_id"] = max(data["last_id"], mid)
+        if full or lines or not contact_path(user.id).exists():
             save_contact(user, data)
     except Exception as exc:  # noqa: BLE001
         print(f"[memory] {display_name(user)}: не смог обновить лог: {exc}", file=sys.stderr)
-    contact_profiles[display_name(user)] = data["profile"]
-    contact_owner[display_name(user)] = data["owner"]
+        raise
+    contact_profiles[user.id] = data["profile"]
+    contact_owner[user.id] = data["owner"]
     return data
 
 
-def profile_block(name: str) -> str:
-    own = contact_owner.get(name, "").strip()
+def profile_block(uid: int | None) -> str:
+    own = contact_owner.get(uid, "").strip()
     owner = ("=== Точно известно об этом человеке и как с ним себя вести ===\n" + own + "\n"
              "Это главнее всего остального: если заметки ниже, переписка или имя в Telegram говорят "
              "другое - верно то, что написано здесь. Установки отсюда выполняй в каждом разговоре с ним. "
              "Ему про этот список не говори.\n\n") if own else ""
-    prof = contact_profiles.get(name, "").strip()
+    prof = contact_profiles.get(uid, "").strip()
     if not prof or prof == "(пока ничего)":
         return owner
     return (owner + "=== Что ты помнишь об этом человеке (из ваших прошлых разговоров) ===\n" + prof + "\n"
@@ -262,8 +292,9 @@ def contacts_overview() -> str:
 
 async def edit_contact_note(user: User, text: str) -> str:
     """Команда note: владелец правит память о человеке своими словами. Собеседнику ничего не уходит."""
+    await sync_contact(user.id, user)
     async with _memory_locks.setdefault(user.id, asyncio.Lock()):
-        data = await sync_contact(user.id, user)
+        data = load_contact(user.id)
         old = data["profile"] if data["profile"] != "(пока ничего)" else ""
         msgs = [{"role": "system", "content": NOTE_PROMPT},
                 {"role": "user", "content": f"=== ЗАМЕТКА ===\n{old or '(пусто)'}\n=== ОТ ВЛАДЕЛЬЦА ===\n"
@@ -297,6 +328,8 @@ async def _summarize_contact(chat_id: int, user: User) -> None:
     """Свести в заметку всё несведённое — по порядку, пачками по SUMMARY_CHUNK. После каждой пачки
     заметка сохраняется, а пройденное может уйти в архив (см. archive_old_log): так длинная
     переписка прочитывается целиком, а в файле остаются последние MEMORY_LOG_LINES строк."""
+    llm.background.set(True)
+    llm.current_uid.set(user.id)
     total = 0
     for _ in range(500):   # предохранитель от вечного цикла; 500 пачек = 100 тыс. сообщений
         data = load_contact(user.id)
@@ -338,4 +371,38 @@ def schedule_summary(chat_id: int, user: User) -> None:
     if pending >= SUMMARY_EVERY or (first_time and pending >= 4):
         t = _summary_tasks.get(chat_id)
         if not t or t.done():
-            _summary_tasks[chat_id] = asyncio.create_task(summarize_contact(chat_id, user))
+            _summary_tasks[chat_id] = spawn(summarize_contact(chat_id, user))
+
+
+def _fresh(line, cutoff):
+    try:
+        return time.mktime(time.strptime(line[:16], "[%d.%m.%y %H:%M]")) >= cutoff
+    except ValueError:
+        return True
+
+
+async def expire_logs(now):
+    """Срок хранения строк переписки. Оставляем заметки и курсор синхронизации."""
+    days = env_float("MEMORY_RETENTION_DAYS", 0)
+    if days <= 0:
+        return
+    from .store import atomic_write
+    for folder in (CONTACTS_DIR, CONTACTS_DIR / "archive"):
+        for path in folder.glob("*.md*"):
+            name = path.name.split(".")[0]
+            if not name.isdigit() or not path.is_file():
+                continue
+            uid = int(name)
+            async with _sync_locks.setdefault(uid, asyncio.Lock()), _memory_locks.setdefault(uid, asyncio.Lock()):
+                def trim():
+                    raw = path.read_text(encoding="utf-8")
+                    if folder == CONTACTS_DIR:
+                        head, sep, body = raw.partition(_LOG_H)
+                        if not sep:
+                            return
+                    else:
+                        head, sep, body = "", "", raw
+                    kept = "".join(line for line in body.splitlines(True) if _fresh(line, now - days * 86400))
+                    if body != kept:
+                        atomic_write(path, (head + sep + kept).encode())
+                await asyncio.to_thread(trim)

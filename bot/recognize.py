@@ -12,10 +12,9 @@ from pathlib import Path
 
 from telethon.tl import functions
 
+from . import files
 from .config import CFG, STATE_DIR, env_float, env_str
 from .shared import client, notify, tg
-from . import files
-
 
 # ── голосовые: распознавание речи (faster-whisper, локально на CPU) ──────────
 WHISPER_MODEL = env_str("WHISPER_MODEL", default="small").strip()   # "" / 0 — выключить
@@ -165,8 +164,11 @@ def _a() -> str:
 
 def describe_call(msg) -> str | None:
     """Служебное «звонок» в истории — чтобы модель знала, что он звонил и его сбросили."""
-    from telethon.tl.types import (MessageActionPhoneCall, PhoneCallDiscardReasonBusy,  # noqa: PLC0415
-                                   PhoneCallDiscardReasonMissed)
+    from telethon.tl.types import (  # noqa: PLC0415
+        MessageActionPhoneCall,
+        PhoneCallDiscardReasonBusy,
+        PhoneCallDiscardReasonMissed,
+    )
     act = getattr(msg, "action", None)
     if not isinstance(act, MessageActionPhoneCall):
         return None
@@ -227,7 +229,7 @@ def describe(msg) -> str:
 
 
 # id сообщения → data:URL картинки (уменьшенной), чтобы модель видела фото
-photo_cache: dict[int, str] = {}
+photo_cache: dict[tuple[int,int], str] = {}
 # [фото#id] / [стикер#id 😂] / [гифка#id] — картинка (или кадр) подставляется для модели
 PHOTO_TAG_RE = re.compile(r"\[(фото|стикер|гифка|видео|кружочек)#(\d+)((?: [^\]\n]*)?)\]")
 NO_PHOTO = "[фото - ты его НЕ видишь, не выдумывай что на нём]"
@@ -260,7 +262,7 @@ PHOTO_SIDE = 768    # длинная сторона, px: больше — мед
 
 
 async def load_photo(m) -> None:
-    if m.id in photo_cache:
+    if (m.chat_id, m.id) in photo_cache:
         return
     try:
         raw = await tg(client.download_media(m, file=bytes), CFG["tg_timeout"] * 3)
@@ -271,9 +273,11 @@ async def load_photo(m) -> None:
         img.thumbnail((PHOTO_SIDE, PHOTO_SIDE))
         buf = io.BytesIO()
         img.save(buf, "JPEG", quality=85)
-        photo_cache[m.id] = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+        photo_cache[m.chat_id, m.id] = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
         while len(photo_cache) > 50:
-            photo_cache.pop(next(iter(photo_cache)))
+            key = next(iter(photo_cache))
+            photo_cache.pop(key)
+            ttl_loaded.pop(key, None)
     except Exception as exc:  # noqa: BLE001
         print(f"[photo] не смог загрузить {m.id}: {exc}", file=sys.stderr)
 
@@ -311,7 +315,7 @@ def _to_data_url(raw: bytes) -> str:
 async def load_media_frame(m) -> None:
     """Стикер/гифка → одна картинка для модели: статичный стикер как есть, видеостикер и
     гифка — кадр из середины, анимированный .tgs — его превью от Telegram."""
-    if m.id in photo_cache:
+    if (m.chat_id, m.id) in photo_cache:
         return
     try:
         mime = (getattr(m.file, "mime_type", "") or "").lower()
@@ -330,9 +334,11 @@ async def load_media_frame(m) -> None:
                 frame = await tg(client.download_media(m, file=bytes, thumb=-1), CFG["tg_timeout"] * 3)
         if not frame:
             return
-        photo_cache[m.id] = await asyncio.to_thread(_to_data_url, frame)
+        photo_cache[m.chat_id, m.id] = await asyncio.to_thread(_to_data_url, frame)
         while len(photo_cache) > 50:
-            photo_cache.pop(next(iter(photo_cache)))
+            key = next(iter(photo_cache))
+            photo_cache.pop(key)
+            ttl_loaded.pop(key, None)
     except Exception as exc:  # noqa: BLE001
         print(f"[media] не смог взять кадр {m.id}: {exc}", file=sys.stderr)
 
@@ -377,7 +383,7 @@ def _video_grid(raw: bytes, duration: float, n: int) -> bytes | None:
 
 async def load_video(m) -> None:
     """Видео/кружочек → сетка кадров в photo_cache (для vision-модели)."""
-    if m.id in photo_cache:
+    if (m.chat_id, m.id) in photo_cache:
         return
     try:
         dur = float(getattr(m.file, "duration", 0) or 0)
@@ -393,9 +399,11 @@ async def load_video(m) -> None:
             frame = await tg(client.download_media(m, file=bytes, thumb=-1), CFG["tg_timeout"] * 3)
         if not frame:
             return
-        photo_cache[m.id] = await asyncio.to_thread(_to_data_url, frame)
+        photo_cache[m.chat_id, m.id] = await asyncio.to_thread(_to_data_url, frame)
         while len(photo_cache) > 50:
-            photo_cache.pop(next(iter(photo_cache)))
+            key = next(iter(photo_cache))
+            photo_cache.pop(key)
+            ttl_loaded.pop(key, None)
     except Exception as exc:  # noqa: BLE001
         print(f"[video] не смог взять кадры {m.id}: {exc}", file=sys.stderr)
 
@@ -403,7 +411,7 @@ async def load_video(m) -> None:
 # ── одноразовые фото/видео («просмотр один раз» / таймер) ────────────────────
 # Бот смотрит их как обычные, а после ответа «открывает» в Telegram — они сгорают
 # у обоих, как если бы ты сам открыл. Из памяти бота картинка тоже удаляется.
-ttl_loaded: dict[int, int] = {}      # id одноразового → chat_id (скачано, ждёт просмотра)
+ttl_loaded: dict[tuple[int,int], int] = {}      # id одноразового → chat_id (скачано, ждёт просмотра)
 ttl_seen: dict[int, set[int]] = {}   # chat_id → id одноразовых, которые модель уже видела
 
 
@@ -419,7 +427,8 @@ def is_ttl_gone(msg) -> bool:
 
 async def burn_ttl(chat_id: int) -> None:
     ids = sorted(ttl_seen.pop(chat_id, set()))
-    if not ids:
+    from .store import state
+    if not ids or state.get("simulate"):
         return
     try:
         res = await tg(client(functions.messages.ReadMessageContentsRequest(id=ids)))
@@ -434,6 +443,6 @@ async def burn_ttl(chat_id: int) -> None:
     except Exception as exc:  # noqa: BLE001
         print(f"[ttl] {chat_id}: не смог открыть одноразовые {ids}: {exc}", file=sys.stderr)
     for i in ids:
-        photo_cache.pop(i, None)
-        ttl_loaded.pop(i, None)
+        photo_cache.pop((chat_id, i), None)
+        ttl_loaded.pop((chat_id, i), None)
         _raw_cache.pop(f"{chat_id}:{i}", None)

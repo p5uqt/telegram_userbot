@@ -3,11 +3,10 @@ import re
 import sys
 import time
 
+from . import files, mymedia, prompt, recognize, talk
 from .config import ANON_NAME, CFG
 from .shared import client, tg, tg_iter
 from .store import is_bot_msg, state
-from . import files, mymedia, prompt, recognize, talk
-
 
 REPLY_RE = re.compile(r"\[в ответ на твоё сообщение «([^\n]*?)»\] [^\n]*\Z")
 
@@ -36,7 +35,7 @@ def reply_prefix(m, by_id: dict) -> str:
     return f"[в ответ на {whose} «{quote}»] "
 
 
-async def collect_history(chat_id: int, name: str):
+async def collect_history(chat_id: int, name: str, *, snapshot=None):
     """Returns (lines, manual_recent, last_text).
 
     manual_recent=True if you wrote yourself lately; last_text is the newest message
@@ -48,7 +47,10 @@ async def collect_history(chat_id: int, name: str):
     cutoff = time.time() - takeover * 60
     limit = CFG["anon_history"] if anon else CFG["history"]
     msgs = await tg_iter(client.iter_messages(chat_id, limit=limit))
-    floor_id = (state.get("anon_partner") or 0) if anon else 0
+    floor_id = (state.get("anon_partner") or 0) if anon else state.get("memory_floor", {}).get(str(chat_id), 0)
+    msgs = [m for m in msgs if m.id > floor_id]
+    if snapshot is not None:
+        snapshot[:] = msgs
     for m in [m for m in msgs if files.is_doc(m) and m.id > floor_id][:files.DOCS_IN_HISTORY]:  # новые первыми
         await files.load_doc(m)
     for m in [m for m in msgs if (m.voice or m.video_note or m.video) and not m.out and m.id > floor_id][:5]:
@@ -57,7 +59,7 @@ async def collect_history(chat_id: int, name: str):
     # иначе модель видит только «да» / «это» и не понимает, к чему это относится
     by_id = {m.id: m for m in msgs}
     missing = list({m.reply_to_msg_id for m in msgs
-                    if m.reply_to_msg_id and m.reply_to_msg_id not in by_id})
+                    if m.reply_to_msg_id and m.reply_to_msg_id > floor_id and m.reply_to_msg_id not in by_id})
     if missing:
         try:
             for r in await tg(client.get_messages(chat_id, ids=missing)):
@@ -73,7 +75,8 @@ async def collect_history(chat_id: int, name: str):
             body = recognize.voice_text(m)  # своё голосовое: только слова, иначе модель копирует «[голосовое, 0:06]»
         if not body or (anon and m.out and body.startswith("/")):
             continue
-        body = reply_prefix(m, by_id) + body
+        if not floor_id or (m.reply_to_msg_id or 0) > floor_id:
+            body = reply_prefix(m, by_id) + body
         if m.out:
             mine = is_bot_msg(chat_id, m.id)
             if not mine:
@@ -98,6 +101,6 @@ async def collect_history(chat_id: int, name: str):
                 await recognize.load_video(m)
             else:
                 await recognize.load_media_frame(m)
-            if recognize.is_ttl(m) and m.id in recognize.photo_cache:
-                recognize.ttl_loaded[m.id] = chat_id
+            if recognize.is_ttl(m) and (chat_id, m.id) in recognize.photo_cache:
+                recognize.ttl_loaded[chat_id, m.id] = chat_id
     return lines, manual_recent, last_text, last_manual_ts

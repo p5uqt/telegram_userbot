@@ -13,10 +13,32 @@ from pathlib import Path
 from telethon import TelegramClient, events
 from telethon.tl.types import User
 
+from . import (
+    anon,
+    commands,
+    control,
+    handlers,
+    llm,
+    mymedia,
+    prompt,
+    recognize,
+    responder,
+    talk,
+)
 from .config import ACCOUNT, CFG, STATE_DIR
-from .shared import anon_touch, client, display_name, last_incoming, notify, rt, spawn, tg, tg_iter, workers
+from .shared import (
+    anon_touch,
+    client,
+    display_name,
+    last_incoming,
+    notify,
+    rt,
+    spawn,
+    tg,
+    tg_iter,
+    workers,
+)
 from .store import SLEEP, allowed, save_state, sleep_until, state
-from . import anon, commands, control, handlers, llm, mymedia, prompt, recognize, responder, talk
 
 
 async def catch_up() -> None:
@@ -171,6 +193,11 @@ async def main() -> None:
         sys.exit("Заполни TG_API_ID и TG_API_HASH в .env (https://my.telegram.org → API development tools)")
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     acquire_instance_lock()
+    from . import maintenance, monitor
+    os.umask(0o077)
+    STATE_DIR.chmod(0o700)
+    monitor.enabled = True
+    spawn(maintenance.run())
     session_path = STATE_DIR / "account"
     session = str(session_path)
     for attempt in range(6):
@@ -236,6 +263,8 @@ async def main() -> None:
         spawn(anon.anon_idle_watch())
     if SLEEP:
         spawn(sleep_watch())
+    if not (STATE_DIR / "state.json.bak").exists():
+        save_state()
     await catch_up()
     if state["media_queue"]:
         await mymedia.restore_media_queue()

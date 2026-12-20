@@ -8,6 +8,7 @@
 В ub: accounts — список аккаунтов, use <имя> — переключиться, all <команда> — на всех.
 """
 import json
+import os
 import re
 import socket
 import sys
@@ -16,6 +17,7 @@ import time
 from pathlib import Path
 
 import accounts
+from bot.terminal_ui import Panel, SHORTCUTS, clean, clip
 
 HERE = Path(__file__).resolve().parent
 MAIN = "--main" in sys.argv          # запущен из run.sh: exit останавливает бота
@@ -44,15 +46,18 @@ def multi() -> bool:
     return len(accounts.list_accounts()) > 1
 
 
-GENERAL_CMDS = ["help", "accounts", "use", "all", "logs", "clear", "exit"]
+GENERAL_CMDS = ["menu", "help", "accounts", "use", "all", "logs", "clear", "exit"]
 # команды бота без свободного текста: для них «<команда> all» = «all <команда>»
 ALL_SUFFIX_CMDS = {"restart", "pause", "resume", "status", "media"}
 TTY = sys.stdout.isatty()
+COLOR = TTY and "NO_COLOR" not in os.environ and os.getenv("TERM") != "dumb"
 C = {"in": "\033[36m", "bot": "\033[32m", "me": "\033[33m", "sys": "\033[2m", "log": "\033[2m",
-     "err": "\033[31m", "off": "\033[0m"} if TTY else dict.fromkeys(
+     "err": "\033[31m", "off": "\033[0m"} if COLOR else dict.fromkeys(
     ("in", "bot", "me", "sys", "log", "err", "off"), "")
 LOCAL_HELP = (
     "\n\nВ ub:\n"
+    "  menu / 0                     главная панель и быстрые действия 1–6\n"
+    "  next / prev                  страницы чатов, номер открывает чат\n"
     "  accounts                     аккаунты: какие запущены, кто текущий\n"
     "  use <имя>                    перейти в аккаунт (ub[имя]>); use без имени — назад в общий режим (ub>)\n"
     "  all <команда>                выполнить на всех запущенных аккаунтах (all pause, all status)\n"
@@ -65,20 +70,20 @@ LOCAL_HELP = (
     + "\n↑/↓ — история команд, Tab — дополнение, Ctrl+C — стереть строку, "
       "а в открытом чате с пустой строкой — закрыть чат (как close)")
 
-state = {"chat": None, "chat_id": None, "reading": False, "commands": ["help"], "sock": None,
+state = {"page": None, "targets": [], "chat": None, "chat_id": None, "reading": False, "commands": ["help"], "sock": None,
          "skip": 0, "quit": False, "account": ACCOUNT, "switching": False}
 result_ready = threading.Event()
 result_text: list[str] = []
 print_lock = threading.Lock()
 
 
-PROMPT_COLOR = "\033[35m" if TTY else ""   # пурпурный — не путается с сообщениями
+PROMPT_COLOR = "\033[35m" if COLOR else ""   # пурпурный — не путается с сообщениями
 
 
 def prompt(rl: bool = False) -> str:
     """rl=True — для input(): readline'у нужны \\001…\\002 вокруг escape-кодов, иначе ломается длина строки."""
     acc = f"{state['account']}" if state["account"] and multi() else ""
-    where = "/".join(x for x in (acc, state["chat"] or "") if x)
+    where = "/".join(x for x in (acc, clip(state["chat"] or "", 32)) if x)
     text = f"ub[{where}]> " if where else "ub> "
     if not PROMPT_COLOR:
         return text
@@ -168,7 +173,7 @@ def handle(raw: str) -> None:
         return
     kind = msg.get("type")
     if kind == "hello":
-        state["commands"] = msg.get("commands", []) + ["logs", "clear", "exit", "accounts", "use", "all"]
+        state["commands"] = msg.get("commands", []) + ["menu", "next", "prev", "logs", "clear", "exit", "accounts", "use", "all"]
     elif kind == "result":
         if state["skip"]:  # ответ на служебный open после переподключения
             state["skip"] -= 1
@@ -177,7 +182,7 @@ def handle(raw: str) -> None:
         result_text[:] = [msg.get("text", "")]
         result_ready.set()
     elif kind == "msg":
-        show(C.get(msg.get("kind"), "") + msg.get("text", "") + C["off"])
+        show(C.get(msg.get("kind"), "") + clean(msg.get("text", "")) + C["off"])
 
 
 def reader() -> None:
@@ -250,13 +255,34 @@ _HELP_ROW = re.compile(r"^  (\S.*?)\s{2,}(\S.*)$")     # «  команда [а�
 _HELP_CONT = re.compile(r"^\s{20,}(\S.*)$")            # продолжение описания с новой строки
 
 
+def grouped_help(text):
+    groups = [
+        ("Общение", "chats open close history write tell forget send media undo"),
+        ("Подтверждение", "drafts ok edit no redo approve"),
+        ("Очередь и режим работы", "queue cancel pause resume panic simulate"),
+        ("Настройки чатов", "set mute unmute allow deny reset"),
+        ("Память", "info note sync purge"),
+        ("Диагностика", "status health stats audit restart help"),
+    ]
+    lines = text.splitlines()
+    rows = {line.split()[0]: line for line in lines if _HELP_ROW.match(line)}
+    if "chats" not in rows:
+        return text
+    out = []
+    for heading, keys in groups:
+        out += [heading + ":"] + [rows.pop(k) for k in keys.split() if k in rows] + [""]
+    out += list(rows.values())
+    out += [line for line in lines[1:] if line and not _HELP_ROW.match(line)]
+    return "\n".join(out)
+
+
 def pretty_help(text: str, title: bool = False) -> str:
     """Справка таблицей по ширине окна: длинное описание переносится под свою колонку, а не
     в начало строки; команда подсвечена, аргументы приглушены. title — первая строка это
     сама команда (help <команда>)."""
     import shutil  # noqa: PLC0415
     import textwrap  # noqa: PLC0415
-    width = max(50, shutil.get_terminal_size((100, 24)).columns - 1)   # вся ширина окна
+    width = max(24, shutil.get_terminal_size((100, 24)).columns - 1)   # вся ширина окна
 
     def wrap(txt: str, w: int, **kw) -> list[str]:
         """Перенос по ширине; если на последней строке осталось одно слово — сужаем чуть-чуть,
@@ -270,7 +296,7 @@ def pretty_help(text: str, title: bool = False) -> str:
                 if len(alt[-1].split()) > 1:
                     return alt
         return base
-    bold, dim, key, off = ("\033[1m", "\033[2m", "\033[36m", C["off"]) if TTY else ("", "", "", "")
+    bold, dim, key, off = ("\033[1m", "\033[2m", "\033[36m", C["off"]) if COLOR else ("", "", "", "")
     items: list[list[str]] = []
     for ln in text.split("\n"):
         if m := _HELP_ROW.match(ln):
@@ -289,6 +315,10 @@ def pretty_help(text: str, title: bool = False) -> str:
         if it[0] == "row":
             name, _, args = it[1].partition(" ")
             head = f"  {key}{name}{off}" + (f" {dim}{args}{off}" if args else "")
+            if width < 58:
+                out.append(head)
+                out += ["    " + line for line in wrap(it[2],width-4)]
+                continue
             desc = wrap(it[2], max(20, width - col))
             if len(it[1]) + 2 > col - 2:      # команда длиннее колонки — описание со следующей строки
                 out.append(head)
@@ -321,7 +351,7 @@ def _time_key(line: str) -> tuple:
     return (m.group(2), m.group(1), m.group(3)) if m else ()
 
 
-ACC_COLORS = ["\033[36m", "\033[35m", "\033[33m", "\033[34m", "\033[32m", "\033[91m"] if TTY else [""]
+ACC_COLORS = ["\033[36m", "\033[35m", "\033[33m", "\033[34m", "\033[32m", "\033[91m"] if COLOR else [""]
 
 
 class LogView:
@@ -424,6 +454,7 @@ def switch(name: str | None) -> str:
     state["switching"] = old is not None   # reader читает старый сокет — пусть просто перейдёт на новый
     state["account"], state["chat"], state["chat_id"], state["skip"] = name, None, None, 0
     state["sock"] = s
+    state.update(page=None, targets=[])
     state["commands"] = GENERAL_CMDS if s is None else state["commands"]
     if old is not None:
         try:
@@ -472,8 +503,86 @@ def normalize(parts: list[str]) -> list[str]:
     return parts
 
 
+def display_screen(cmd, offset=0):
+    ui = Panel(COLOR)
+    state.update(page=None, targets=[])
+    if not state["account"]:
+        print(ui.title("UB  /  Аккаунты"))
+        active = running()
+        state["accounts_menu"] = active
+        for number, name in enumerate(active,1):
+            print(ui.ink(str(number)) + "  " + name + ui.ink("  ● подключён","32"))
+        for name in accounts.list_accounts():
+            if name not in active:
+                print(ui.ink(f"   {name}  ○ не запущен","2"))
+        print("\nНомер · выбрать аккаунт    all status · обзор")
+        print("logs · общий лог    help · команды")
+        return
+    query = {"menu": "__panel", "chats": f"__chats {offset} 8", "drafts": "__drafts", "stats": "__metrics", "queue": "__jobs"}[cmd]
+    raw = request(query)
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict) and "error" in data:
+            print(clean(data["error"]))
+            return
+        if cmd == "menu":
+            text = ui.home(data, state["chat"])
+        elif cmd == "chats":
+            text = ui.chats(data, offset)
+            state.update(page=offset, more=data["more"], targets=[c["id"] for c in data["items"]])
+        elif cmd == "stats":
+            text = ui.stats(data)
+        elif cmd == "queue":
+            text = ui.jobs(data)
+        else:
+            text = ui.drafts(data)
+    except (ValueError, KeyError, TypeError):
+        text = clean(raw) if not raw.startswith(("{", "[")) else "Обнови userbot для нового меню"
+    with print_lock:
+        print(text)
+
+
+def navigate(line):
+    cmd = line.lower()
+    if cmd in ("menu", "меню", "home", "0"):
+        display_screen("menu")
+        return None
+    if not state["account"] and cmd.isascii() and cmd.isdigit() and len(cmd) < 4:
+        active = state.get("accounts_menu", [])
+        if 1 <= int(cmd) <= len(active):
+            return "use " + active[int(cmd)-1]
+        print("Выбери аккаунт из списка · menu")
+        return None
+    if state["account"] and state["page"] is not None:
+        if cmd in ("next", "prev"):
+            if (cmd == "next" and state["more"]) or (cmd == "prev" and state["page"]):
+                display_screen("chats", state["page"] + (8 if cmd == "next" else -8))
+            else:
+                print("Это крайняя страница")
+            return None
+        pick = re.fullmatch(r"(?:(?:open|cd) +)?([0-9]{1,2})", cmd)
+        if pick:
+            number = int(pick[1]) - state["page"]
+            if 1 <= number <= len(state["targets"]):
+                line = f"open {state['targets'][number-1]}"
+            else:
+                print("Выбери номер из списка или введи menu")
+                return None
+    elif state["account"]:
+        line = SHORTCUTS.get(cmd, line)
+    if state["account"] and line.lower() in ("chats", "ls", "drafts", "queue", "stats"):
+        display_screen("chats" if line.lower()=="ls" else line.lower())
+        return None
+    state.update(page=None, targets=[])
+    return line
+
+
 def execute(line: str, oneshot: bool = False) -> bool:
     """Выполнить строку ub — набранную в ub> или переданную в ./ub <команда>. False — пора выходить."""
+    if not oneshot or line.lower() == "menu":
+        line = navigate(line)
+        if line is None:
+            return True
     parts = normalize(line.split())
     cmd = parts[0].lower()
     if cmd in ("exit", "quit", "q"):
@@ -489,8 +598,11 @@ def execute(line: str, oneshot: bool = False) -> bool:
             print("use — только в ub; для одной команды аккаунту: ./ub -a <имя> <команда>")
         elif len(parts) > 1:
             print(switch(parts[1]))
+            if state["account"] == parts[1]:
+                display_screen("menu")
         elif multi():
             print(switch(None))
+            display_screen("menu")
         else:
             print("аккаунт один — переключаться некуда")
         return True
@@ -507,11 +619,15 @@ def execute(line: str, oneshot: bool = False) -> bool:
                           + "\n\nКоманды бота (status, chats, open, tell, restart…) — внутри аккаунта: "
                             "use <имя>, там help покажет их все. Или сразу всем: all <команда>."))
         return True
-    text = request(line)   # команды боту normalize не меняет — шлём как набрано (с пробелами в тексте)
+    text = clean(request(line))   # команды боту normalize не меняет — шлём как набрано (с пробелами в тексте)
     if cmd in ("help", "h", "?"):
-        text = pretty_help(text + (LOCAL_HELP if len(parts) == 1 else ""), title=len(parts) > 1)
+        text = pretty_help(grouped_help(text) + LOCAL_HELP if len(parts) == 1 else text, title=len(parts)>1)
     with print_lock:
+        if not oneshot and cmd in ("queue", "status", "stats", "health", "audit"):
+            print(Panel(COLOR).title({"queue":"Очередь","status":"Состояние","stats":"Статистика","health":"Диагностика","audit":"Журнал действий"}[cmd]))
         print(colorize(text))
+        if not oneshot and cmd in ("open", "cd") and state["chat"]:
+            print(C["sys"] + "write · написать самому    tell · поручить боту    close · назад" + C["off"])
     return True
 
 
@@ -577,11 +693,8 @@ def main() -> None:
                                             + [None])[i] if readline.get_begidx() == 0 else None)
     readline.parse_and_bind("tab: complete")
     stop = "exit — остановить ботов" if MAIN else "exit — выйти (боты продолжат работать)"
-    if general:
-        print(f"{C['sys']}работают аккаунты: {', '.join(running())}. use <имя> — перейти в аккаунт, "
-              f"logs — общий лог, help — команды, {stop}{C['off']}")
-    else:
-        print(f"{C['sys']}бот работает. help — команды, logs — лог бота, {stop}{C['off']}")
+    display_screen("menu")
+    print(C["sys"] + stop + "   ·   Tab — дополнение" + C["off"])
     while True:
         try:
             state["reading"] = True
@@ -595,8 +708,8 @@ def main() -> None:
             print()
             if state["chat"] and not typed:
                 state["reading"] = False
-                with print_lock:
-                    print(f"{C['sys']}{request('close')}{C['off']}")
+                result = request("close")
+                print(C["sys"] + clean(result) + C["off"])
             continue
         finally:
             state["reading"] = False

@@ -73,7 +73,13 @@ def spawn(coro) -> asyncio.Task:
     задачу без ссылки сборщик мусора может убрать посреди работы."""
     task = asyncio.create_task(coro)
     _bg_tasks.add(task)
-    task.add_done_callback(_bg_tasks.discard)
+    def finished(done):
+        _bg_tasks.discard(done)
+        if not done.cancelled() and (error := done.exception()) is not None:
+            from . import monitor
+            monitor.event("background_error")
+            print(f"[background] {done.get_name()}: {error}", file=sys.stderr)
+    task.add_done_callback(finished)
     return task
 
 
@@ -113,7 +119,8 @@ async def notify(text: str, important: bool = False) -> None:
     NOTIFY=important; остальное (каждый ответ бота, отправленные файлы) — только при NOTIFY=all.
     Бот управления получает их всегда (сам фильтрует по CONTROL_BOT_NOTIFY)."""
     push_subscribers({"type": "msg", "kind": "notify", "important": important, "text": text[:4000]})
-    if CFG["notify"] == "off" or (CFG["notify"] == "important" and not important):
+    from .store import state
+    if state.get("simulate") or CFG["notify"] == "off" or (CFG["notify"] == "important" and not important):
         return
     try:
         await tg(client.send_message(rt.notify_target, text[:4000]))

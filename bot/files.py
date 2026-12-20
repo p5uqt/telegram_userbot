@@ -7,11 +7,10 @@ import re
 import sys
 from pathlib import Path
 
+from . import control, delivery, mymedia
 from .config import CFG, HERE, MEDIA_KINDS, env_str
 from .shared import client, notify, tg
 from .store import save_state
-from . import control, mymedia
-
 
 # ── файлы ────────────────────────────────────────────────────────────────────
 # Папка, из которой бот может отправлять файлы и куда сохраняет созданные им.
@@ -28,7 +27,7 @@ MAX_DOC_BYTES = 300_000     # больше — не читаем
 DOC_PROMPT_CHARS = 6000     # сколько текста файла показывать модели
 MAX_CREATE_BYTES = 200_000
 DOCS_IN_HISTORY = 3         # содержимое — только у последних N файлов в чате
-doc_cache: dict[int, str | None] = {}  # id сообщения → текст файла (None — не текст)
+doc_cache: dict[tuple[int,int], str | None] = {}  # id сообщения → текст файла (None — не текст)
 
 
 def _decode_text(raw: bytes) -> str | None:
@@ -46,7 +45,11 @@ def _docx_text(raw: bytes) -> str | None:
     import zipfile  # noqa: PLC0415
     try:
         with zipfile.ZipFile(io.BytesIO(raw)) as z:
-            xml = z.read("word/document.xml").decode("utf-8", "replace")
+            with z.open("word/document.xml") as document:
+                raw_xml = document.read(4_000_001)
+            if len(raw_xml) > 4_000_000:
+                return None
+            xml = raw_xml.decode("utf-8", "replace")
     except Exception:  # noqa: BLE001
         return None
     xml = re.sub(r"</w:p>", "\n", xml)
@@ -76,19 +79,19 @@ def is_doc(msg) -> bool:
 
 
 async def load_doc(m) -> None:
-    if m.id in doc_cache:
+    if (m.chat_id, m.id) in doc_cache:
         return
     name, size = m.file.name or "", m.file.size or 0
     mime = m.file.mime_type or ""
     if size > MAX_DOC_BYTES or not (Path(name).suffix.lower() in TEXT_EXT | {".docx"} or mime.startswith("text/")):
-        doc_cache[m.id] = None
+        doc_cache[m.chat_id, m.id] = None
         return
     try:
         raw = await tg(client.download_media(m, file=bytes), CFG["tg_timeout"] * 3)
-        doc_cache[m.id] = file_to_text(name, raw or b"", mime)
+        doc_cache[m.chat_id, m.id] = await asyncio.to_thread(file_to_text, name, raw or b"", mime)
     except Exception as exc:  # noqa: BLE001
         print(f"[doc] не смог загрузить {m.id}: {exc}", file=sys.stderr)
-        doc_cache[m.id] = None
+        doc_cache[m.chat_id, m.id] = None
     while len(doc_cache) > 100:
         doc_cache.pop(next(iter(doc_cache)))
 
@@ -97,7 +100,7 @@ def describe_doc(msg) -> str:
     name = msg.file.name or "без имени"
     caption = (msg.text or "").strip()
     head = f"[файл «{name}»]" + (f" {caption}" if caption else "")
-    content = doc_cache.get(msg.id)
+    content = doc_cache.get((msg.chat_id, msg.id))
     if content is None:
         kb = (msg.file.size or 0) // 1024
         return f"{head} ({kb} КБ, содержимое ты не видишь)"
@@ -115,7 +118,7 @@ def _safe_name(name: str) -> str:
 def list_files() -> list[Path]:
     if not FILES_DIR.is_dir():
         return []
-    return sorted((f for f in FILES_DIR.iterdir() if f.is_file() and not f.name.startswith(".")),
+    return sorted((f for f in FILES_DIR.iterdir() if f.is_file() and not f.is_symlink() and not f.name.startswith(".")),
                   key=lambda f: f.name.lower())[:40]
 
 
@@ -136,9 +139,10 @@ def create_file(name: str, content: str) -> Path | None:
         return None
     FILES_DIR.mkdir(parents=True, exist_ok=True)
     path, stem, ext, n = FILES_DIR / name, Path(name).stem, Path(name).suffix, 2
-    while path.exists():
+    while path.exists() or path.is_symlink():
         path, n = FILES_DIR / f"{stem}-{n}{ext}", n + 1
-    path.write_bytes(data)
+    with path.open("xb") as output:
+        output.write(data)
     return path
 
 
@@ -151,7 +155,7 @@ def files_note() -> str:
     lines = []
     for f in list_files():
         kb = max(1, f.stat().st_size // 1024)
-        txt = read_text_file(f)
+        txt = None if APPROVE_FILES else read_text_file(f)
         preview = ""
         if txt:
             first = " ".join(txt.split())[:100]
@@ -174,6 +178,9 @@ def files_note() -> str:
 FILE_CREATE_RE = re.compile(
     r"\[\s*создать(?:\s+файл)?\s*:\s*([^\]\n]+?)\s*\]\s*\n?(.*?)\[\s*/\s*создать\s*\]", re.I | re.S)
 FILE_SEND_RE = re.compile(r"\[\s*отправить(?:\s+файл)?\s*:\s*([^\]\n]+?)\s*\]", re.I)
+
+
+APPROVE_FILES = os.getenv("APPROVE_FILES", "0") == "1"
 
 
 def keep_file_tags(text: str) -> tuple[str, str]:
@@ -254,9 +261,10 @@ async def do_file_actions(chat_id: int, acts: list[tuple], name: str, anon: bool
                 continue
             async with client.action(chat_id, "document"):
                 await asyncio.sleep(random.uniform(0.5, 1.5))
+            delivery.check(chat_id)
             msg = await tg(client.send_file(chat_id, str(path), force_document=True), CFG["tg_timeout"] * 3)
             control.bot_sent(chat_id, msg)
-            doc_cache[msg.id] = read_text_file(path)
+            doc_cache[chat_id, msg.id] = await asyncio.to_thread(read_text_file, path)
             print(f"[{chat_id}] → файл {path.name}" + (" (создан)" if act[0] == "create" else ""))
             await notify(f"📎 → {name}: {path.name}")
             ok += 1

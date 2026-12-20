@@ -5,12 +5,12 @@ import json
 import re
 import time
 import urllib.request
+from contextvars import ContextVar
 
 import accounts
 
-from .config import CFG, env_float
-from . import files
-
+from . import files, monitor, privacy
+from .config import CFG, env_float, env_str
 
 THINK_RE = re.compile(r"<think>.*?</think>", re.S)
 
@@ -24,15 +24,42 @@ LLM_QUEUE = {"waiting": 0}
 _SLOT_DIR = accounts.state_dir(accounts.MAIN) / "llm_slots"
 
 
+background = ContextVar("background", default=False)
+current_uid = ContextVar("current_uid", default=None)
+_foreground = 0
+_summary_slot = asyncio.Semaphore(1)
+FALLBACK = env_str("LLM_FALLBACK_MODEL")
+MAX_CALLS = max(1, int(env_float("LLM_MAX_CALLS", 3)))
+BUDGET = max(1, env_float("LLM_REPLY_SECONDS", 120))
+generating = set()
+
+
 async def llm_thread(fn, *args):
+    global _foreground
+    if background.get():
+        async with _summary_slot:
+            return await _slot(fn, *args)
+    _foreground += 1
+    try:
+        return await _slot(fn, *args)
+    finally:
+        _foreground -= 1
+
+
+async def _slot(fn, *args):
     """fn(*args) в потоке, но только когда свободен слот модели. Ожидание — асинхронное,
     поэтому отменённый ответ (собеседник ушёл, /next) просто выходит из очереди."""
+    while background.get() and _foreground:
+        await asyncio.sleep(0.2)
     if not LLM_SLOTS:
         return await asyncio.to_thread(fn, *args)
     _SLOT_DIR.mkdir(parents=True, exist_ok=True)
     fh, waited, t0 = None, False, time.monotonic()
     try:
         while fh is None:
+            if background.get() and _foreground:
+                await asyncio.sleep(0.2)
+                continue
             for i in range(LLM_SLOTS):
                 f = open(_SLOT_DIR / f"slot{i}.lock", "w")
                 try:
@@ -67,10 +94,10 @@ async def llm_thread(fn, *args):
             fh.close()
 
 
-def _ollama_call(messages: list[dict]) -> str:
+def _ollama_call(messages: list[dict], model=None) -> str:
     payload = json.dumps({
-        "model": CFG["ollama_model"],
-        "messages": messages,
+        "model": model or CFG["ollama_model"],
+        "messages": privacy.sanitize(messages),
         "stream": False,
         "think": CFG["ollama_think"],
         "options": {
@@ -91,13 +118,17 @@ def _ollama_call(messages: list[dict]) -> str:
     )
     with urllib.request.urlopen(req, timeout=CFG["timeout"]) as resp:
         data = json.loads(resp.read().decode(errors="replace"))
+    tokens = (data.get("usage") or {}).get("total_tokens") or (
+        (data.get("prompt_eval_count") or 0) + (data.get("eval_count") or 0))
+    if tokens:
+        monitor.event("usage", current_uid.get(), tokens=tokens)
     if data.get("error"):
         raise RuntimeError(f"ollama: {data['error']}")
     return str((data.get("message") or {}).get("content") or "")
 
 
-async def run_ollama(messages: list[dict]) -> str:
-    raw = await llm_thread(_ollama_call, messages)
+async def run_ollama(messages: list[dict], model=None) -> str:
+    raw = await llm_thread(_ollama_call, messages, model)
     # на случай, если модель всё же выдала рассуждения инлайном
     text = THINK_RE.sub("", raw).strip()
     # служебные маркеры ([SKIP]/[ESCALATE]) отдаём как есть
@@ -110,13 +141,13 @@ async def run_ollama(messages: list[dict]) -> str:
     return (first + "\n" + tags).strip()
 
 
-def _openai_call(messages: list[dict], max_tokens: int | None = None) -> str:
+def _openai_call(messages: list[dict], max_tokens: int | None = None, model=None) -> str:
     """POST {LLM_URL}/chat/completions — llama.cpp, Ollama /v1, LM Studio, vLLM,
     OpenRouter, DeepSeek, OpenAI и любой другой OpenAI-совместимый сервер."""
     think = CFG["llm_think"]
     body: dict = {
-        "model": CFG["llm_model"],
-        "messages": messages,
+        "model": model or CFG["llm_model"],
+        "messages": privacy.sanitize(messages),
         "stream": False,
         "temperature": CFG["llm_temp"],
         "max_tokens": 2048 if think else (max_tokens or CFG["llm_max_tokens"]),
@@ -147,14 +178,18 @@ def _openai_call(messages: list[dict], max_tokens: int | None = None) -> str:
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode(errors="replace")[:300]
         raise RuntimeError(f"LLM HTTP {exc.code}: {detail}") from None
+    tokens = (data.get("usage") or {}).get("total_tokens") or (
+        (data.get("prompt_eval_count") or 0) + (data.get("eval_count") or 0))
+    if tokens:
+        monitor.event("usage", current_uid.get(), tokens=tokens)
     if data.get("error"):
         raise RuntimeError(f"LLM: {data['error']}")
     choices = data.get("choices") or [{}]
     return str((choices[0].get("message") or {}).get("content") or "")
 
 
-async def run_openai(messages: list[dict]) -> str:
-    raw = await llm_thread(_openai_call, messages)
+async def run_openai(messages: list[dict], model=None) -> str:
+    raw = await llm_thread(_openai_call, messages, None, model)
     text = THINK_RE.sub("", raw).strip()
     if text.startswith("["):
         return text
@@ -168,9 +203,53 @@ ENGINES = ("openai", "llamacpp", "ollama")
 
 
 async def run_model(messages: list[dict]) -> str:
-    """Один ответ модели по ролям system/user/assistant (ENGINE из .env)."""
-    if CFG["engine"] in ("openai", "llamacpp"):
-        return await run_openai(messages)
-    if CFG["engine"] == "ollama":
-        return await run_ollama(messages)
-    raise RuntimeError(f"неизвестный ENGINE={CFG['engine']!r}: {' | '.join(ENGINES)}")
+    if CFG["engine"] not in ENGINES:
+        raise RuntimeError("неизвестный ENGINE")
+    fn = run_ollama if CFG["engine"] == "ollama" else run_openai
+    started = time.monotonic()
+    try:
+        try:
+            text = await fn(messages)
+        except PermissionError:
+            raise
+        except (OSError, RuntimeError):
+            if not FALLBACK:
+                raise
+            monitor.event("fallback", current_uid.get())
+            text = await fn(messages, FALLBACK)
+    except Exception:
+        monitor.last_model = "ошибка последнего запроса"
+        monitor.event("model_error", current_uid.get())
+        raise
+    monitor.last_model = "успешно " + time.strftime("%H:%M:%S")
+    monitor.event("generation", current_uid.get(), time.monotonic() - started)
+    return text
+
+
+class ReplyBudget:
+    def __init__(self, uid):
+        self.uid = uid
+        self.remaining = BUDGET
+        self.calls = 0
+
+    async def generate(self, messages):
+        if self.calls >= MAX_CALLS or self.remaining <= 0:
+            return ""
+        if self.calls:
+            monitor.event("retry", self.uid)
+        self.calls += 1
+        started = time.monotonic()
+        current_uid.set(self.uid)
+        task = asyncio.current_task()
+        generating.add(task)
+        try:
+            async with asyncio.timeout(self.remaining):
+                return await run_model(messages)
+        except TimeoutError:
+            monitor.event("timeout", self.uid)
+            if self.calls == 1:
+                raise RuntimeError("истёк бюджет времени модели") from None
+            return ""
+        finally:
+            generating.discard(task)
+            self.remaining -= time.monotonic() - started
