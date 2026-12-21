@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 from contextlib import nullcontext
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock, patch
@@ -122,6 +123,48 @@ class Safety(unittest.IsolatedAsyncioTestCase):
             await outbox.deliver_reply(self.uid, "Alex", text, [], None, False, False, False, raw=True)
             self.client.send_message.assert_awaited_once_with(self.uid, text, parse_mode=None)
 
+    async def test_stale_draft_after_restart(self):
+        self.draft()["latest_id"] = 10
+        store.save_state()
+        store.state.update(store.load_state())
+        d = drafts.find_draft(1)
+        self.client.get_messages = AsyncMock(return_value=[NS(id=11)])
+        self.assertIn("ok! 1", await drafts.send_draft(d))
+        self.assertEqual(d["status"], "pending")
+        self.client.send_read_acknowledge.assert_not_awaited()
+        self.client.send_message.assert_not_awaited()
+
+    async def test_legacy_draft_checks_message_date(self):
+        d = self.draft()
+        latest = NS(date=datetime.fromtimestamp(d["created"] + 60))
+        self.client.get_messages = AsyncMock(return_value=[latest])
+        self.assertIn("ok! 1", await drafts.draft_by_reply(d, "+"))
+        self.assertFalse(delivery.pending)
+
+    async def test_approval_lookup_failure_keeps_draft(self):
+        d = self.draft()
+        self.client.get_messages = AsyncMock(side_effect=RuntimeError("offline"))
+        self.assertIn("не удалось проверить", await drafts.send_draft(d))
+        self.assertIs(drafts.find_draft(1), d)
+        self.assertFalse(delivery.pending)
+
+    async def test_concurrent_approval_after_lookup(self):
+        d = self.draft()
+        d["latest_id"] = 10
+        self.client.get_messages = AsyncMock(return_value=[NS(id=10)])
+        with patch.object(responder, "deliver_reply", new=AsyncMock(return_value=True)) as send:
+            await asyncio.gather(drafts.send_draft(d), drafts.send_draft(d))
+            await asyncio.gather(*delivery.pending.get(self.uid, ()))
+            send.assert_awaited_once()
+
+    async def test_redo_lookup_failure_keeps_draft(self):
+        d = self.draft()
+        store.save_state()
+        self.client.get_entity = AsyncMock(side_effect=RuntimeError("offline"))
+        self.assertIn("не нашёл", await drafts.redo_draft(d))
+        self.assertIs(drafts.find_draft(1), d)
+        self.assertEqual(store.load_state()["drafts"][0]["reply"], "test")
+
     async def test_double_approval(self):
         d = self.draft()
         await drafts.send_draft(d, text="one.")
@@ -222,6 +265,24 @@ class Safety(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertEqual(await llm.run_model([]), "ok")
             call.assert_awaited_with([], "other")
+
+    async def test_purge_reports_database_failure(self):
+        self.client.get_messages = AsyncMock(return_value=[NS(id=17)])
+        memory.save_contact(self.user, memory.load_contact(self.uid))
+        with patch.object(monitor, "DB", self.root):
+            result = await operations.purge(self.user)
+        self.assertIn("Частичная очистка", result)
+        self.assertIn("событий", result)
+        self.assertFalse(memory.contact_path(self.uid).exists())
+
+    async def test_purge_removes_only_contact_events(self):
+        self.client.get_messages = AsyncMock(return_value=[])
+        with patch.object(monitor, "enabled", True):
+            monitor.event("incoming", self.uid)
+            monitor.event("incoming", self.uid + 1)
+        result = await operations.purge(self.user)
+        self.assertIn("очищена", result)
+        self.assertEqual(await monitor.query("SELECT uid FROM events"), [(self.uid + 1,)])
 
     async def test_stats(self):
         with patch.object(monitor, "enabled", True):

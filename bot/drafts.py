@@ -65,14 +65,14 @@ def draft_short(d: dict) -> str:
 
 
 async def make_draft(chat_id: int, user: User, name: str, reply: str, acts: list, caption: str | None,
-                     now_media: bool, anon: bool, english: bool, hint_text: str) -> None:
+                     now_media: bool, anon: bool, english: bool, hint_text: str, *, latest_id: int | None = None) -> None:
     for old in [d for d in state["drafts"] if d["chat_id"] == chat_id and d.get("status", "pending") == "pending"]:
         await close_draft(old, f"заменён новым #{state.get('draft_seq', 0) + 1}")
     state["draft_seq"] = state.get("draft_seq", 0) + 1
     d = {"status": "pending", "no": state["draft_seq"], "chat_id": chat_id, "who": commands.who_name(user), "name": name,
          "reply": reply, "acts": [list(a) for a in acts], "caption": caption, "now_media": now_media,
          "anon": anon, "anon_partner": state.get("anon_partner") if anon else None, "english": english,
-         "hint": hint_text, "created": time.time(), "card": None}
+         "hint": hint_text, "created": time.time(), "latest_id": latest_id, "card": None}
     state["drafts"].append(d)
     save_state()
     try:  # всегда в «Избранное», даже при NOTIFY=off: без карточки черновик не одобрить с телефона
@@ -114,22 +114,43 @@ async def drop_chat_drafts(chat_id: int, why: str) -> None:
         await close_draft(d, f"отменён: {why}")
 
 
-async def send_draft(d: dict, text: str | None = None, force: bool = False) -> str:
-    """ok / edit: отправить черновик (или твой текст вместо него) — «как человек», с «печатает»."""
+def _send_error(d: dict, check_freshness: bool) -> str | None:
     if d not in state["drafts"] or d.get("status") == "sending":
         return "черновик уже обрабатывается или закрыт"
     if any(other["chat_id"] == d["chat_id"] and other.get("status") == "sending" for other in state["drafts"]):
         return "в этом чате уже отправляется другой черновик"
     if delivery.blocked(d["chat_id"]):
         return "отправка заблокирована"
-    if d.get("status") == "failed" and not force and text is None:
+    if d.get("status") == "failed" and check_freshness:
         return f"проверь чат на частичную отправку, затем ok! {d['no']}"
+    return None
+
+
+async def send_draft(d: dict, text: str | None = None, force: bool = False) -> str:
+    """ok / edit: отправить черновик (или твой текст вместо него) — «как человек», с «печатает»."""
+    check_freshness = text is None and not force
+    if error := _send_error(d, check_freshness):
+        return error
+    if check_freshness:
+        # После перезапуска last_incoming пуст даже для уже прочитанных новых сообщений.
+        try:
+            messages = await tg(client.get_messages(d["chat_id"], limit=1))
+        except Exception as exc:
+            return f"#{d['no']}: не удалось проверить чат ({exc}). Черновик не отправлен"
+        # Пока ждали Telegram, другой клиент мог подтвердить или закрыть черновик.
+        if error := _send_error(d, check_freshness):
+            return error
+        changed = last_incoming.get(d["chat_id"], 0) > d["created"]
+        if messages:
+            latest = messages[0]
+            changed |= (latest.id > d["latest_id"] if d.get("latest_id") is not None
+                        else latest.date.timestamp() > d["created"])
+        if changed:
+            return (f"#{d['no']}: в чате появились новые сообщения. "
+                    f"Переписать: redo {d['no']}. Отправить всё равно: ok! {d['no']}")
     if d["anon"] and (not state.get("anon_active") or state.get("anon_partner") != d["anon_partner"]):
         await close_draft(d, "отменён: собеседник в анонимке уже сменился")
         return f"#{d['no']}: собеседник в анонимке уже сменился — черновик удалён"
-    if text is None and not force and last_incoming.get(d["chat_id"], 0) > d["created"]:
-        return (f"#{d['no']}: после черновика {d['who']} написал ещё — бот уже готовит новый. "
-                f"Отправить этот всё равно: ok! {d['no']}")
     if text is not None:
         d["edit"] = text
     d["status"] = "sending"
@@ -182,11 +203,13 @@ async def _send_draft(d: dict, text: str | None) -> None:
 
 async def redo_draft(d: dict, wish: str = "") -> str:
     """Переписать черновик: твоё пожелание (или «скажи иначе») становится указанием, как у tell."""
-    await close_draft(d, "переписываю" + (f": {wish}" if wish else ""))
     try:
         user = await tg(client.get_entity(d["chat_id"]))
     except Exception as exc:  # noqa: BLE001
         return f"#{d['no']}: не нашёл собеседника ({exc})"
+    if d not in state["drafts"] or d.get("status") == "sending":
+        return "черновик уже обрабатывается или закрыт"
+    await close_draft(d, "переписываю" + (f": {wish}" if wish else ""))
     old = d["reply"] or d.get("caption") or ""
     owner_hints[d["chat_id"]] = (wish or f"ответь ему иначе, другими словами, не так, как собирался: «{old}»",
                                  time.time())

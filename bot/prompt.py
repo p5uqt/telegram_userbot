@@ -43,13 +43,16 @@ def disclosure_note(name: str) -> str:
             "someone else is replying for you. If they keep pushing, stay confident and don't over-explain.")
 
 
-def build_messages(name: str, history: list[str], extra: str = "", note: str = "", *, uid: int | None = None) -> list[dict]:
+def build_messages(name: str, history: list[str], extra: str = "", note: str = "", *,
+                   uid: int | None = None, text_only: bool = False) -> list[dict]:
     """Промпт для модели настоящими ролями чата (system/user/assistant) — слабая локальная модель
     так не путает свои реплики с чужими и не проигрывает обе стороны диалога."""
     persona = load_persona()
     disc = disclosure_note(name)
+    tools = ("Доступна только текстовая переписка. Не предлагай вложения и не пиши служебные теги.\n\n"
+             if text_only else f"{files.files_note()}\n\n{mymedia.media_note()}")
     system = (
-        f"{rules(disc, name)}\n\n{files.files_note()}\n\n{mymedia.media_note()}=== О владельце ===\n{persona}\n\n{memory.profile_block(uid)}"
+        f"{rules(disc, name)}\n\n{tools}=== О владельце ===\n{persona}\n\n{memory.profile_block(uid)}"
         f"Роль assistant — это ты, владелец (это просто название роли в API, не «ассистент»), роль user — собеседник ({name}). "
         "Отвечай ТОЛЬКО одной новой репликой владельца, ничего не повторяя дословно. "
         "НИКОГДА не пиши реплики за собеседника, не сочиняй диалог и не продолжай его "
@@ -89,7 +92,7 @@ def build_messages(name: str, history: list[str], extra: str = "", note: str = "
         if note:
             hints.append(note)
         msgs[-1]["content"] += f"\n\n[для тебя, собеседник не видит: {'; '.join(hints)}]"
-    return [_with_photos(m, uid) for m in msgs]
+    return msgs if text_only else [_with_photos(m, uid) for m in msgs]
 
 
 def vision_on() -> bool:

@@ -16,7 +16,7 @@ error = ""
 last_model = "ещё не вызывалась"
 
 
-def _query(sql, args):
+def _query(sql, args, strict=False):
     global error
     try:
         with closing(sqlite3.connect(DB, timeout=2)) as db, db:
@@ -30,6 +30,8 @@ def _query(sql, args):
     except sqlite3.Error as exc:
         error = str(exc)
         print("[audit]", exc, file=sys.stderr)
+        if strict:
+            raise
         return []
 
 
@@ -38,8 +40,8 @@ def event(kind, uid=None, seconds=0, tokens=0):
         _pool.submit(_query, "INSERT INTO events VALUES(?,?,?,?,?)", (time.time(), uid, kind, seconds, tokens))
 
 
-async def query(sql, *args):
-    return await asyncio.wrap_future(_pool.submit(_query, sql, args))
+async def query(sql, *args, strict=False):
+    return await asyncio.wrap_future(_pool.submit(_query, sql, args, strict))
 
 
 async def report(history=False):

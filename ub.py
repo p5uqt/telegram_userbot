@@ -56,6 +56,7 @@ C = {"in": "\033[36m", "bot": "\033[32m", "me": "\033[33m", "sys": "\033[2m", "l
     ("in", "bot", "me", "sys", "log", "err", "off"), "")
 LOCAL_HELP = (
     "\n\nВ ub:\n"
+    "  ./ub test                    отдельный чат с моделью без Telegram (из терминала)\n"
     "  menu / 0                     главная панель и быстрые действия 1–6\n"
     "  next / prev                  страницы чатов, номер открывает чат\n"
     "  accounts                     аккаунты: какие запущены, кто текущий\n"
@@ -657,6 +658,13 @@ def run_oneshot(line: str) -> None:
 
 
 def main() -> None:
+    if ARGS == ["test"]:
+        # ub уже извлёк -a из argv. Передаём выбор до загрузки настроек модели.
+        os.environ["UB_ACCOUNT"] = ACCOUNT
+        from bot.terminal_chat import main as chat_main
+
+        chat_main()
+        return
     if ARGS:  # ./ub status, ./ub all pause, ./ub -a work tell @x … — одна команда и выход
         run_oneshot(" ".join(ARGS))
         return

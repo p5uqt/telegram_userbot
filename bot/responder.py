@@ -121,6 +121,7 @@ async def respond(chat_id: int, user: User) -> None:
     mymedia.MEDIA_LANG.set("en" if talk.is_english(history) else "ru")   # медиа — только на языке собеседника
     cm = chat_cfg(chat_id).get("media")
     mymedia.CHAT_MEDIA.set(set(cm) if cm is not None else None)     # set <кто> media … — свои виды для чата
+    latest_id = snapshot[0].id if snapshot else None
     if not anon:
         await memory.sync_contact(chat_id, user, snapshot=snapshot)
         snapshot.clear()
@@ -452,7 +453,7 @@ async def respond(chat_id: int, user: User) -> None:
     if approval or (files.APPROVE_FILES and any(a[0] != "media" for a in file_actions)):
         # не отправляем: черновик тебе на подтверждение (ok / edit / no / redo)
         await drafts.make_draft(chat_id, user, name, reply, file_actions, caption, bool(hint_text), anon,
-                         talk.is_english(history), hint_text)
+                         talk.is_english(history), hint_text, latest_id=latest_id)
         if hint and owner_hints.get(chat_id) == hint:
             owner_hints.pop(chat_id, None)   # указание учтено в черновике
         elif hint and auto_hints.get(chat_id) == hint:

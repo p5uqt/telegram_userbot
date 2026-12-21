@@ -11,6 +11,14 @@ It writes like a real person: short messages, pauses and a "typing…" status, n
 
 ---
 
+## Test the persona without Telegram
+
+Run `./ub test` from the project directory, or `./ub -a work test` for another account. Install the dependencies and make sure the model configured in `.env` is available. No Telegram login or running bot is required.
+
+Enter one message per line. The chat uses the selected persona, style rules, examples and text cleanup. Replies appear as soon as generation finishes, with no simulated reading or typing. Attachments and Telegram actions are disabled. The chat keeps recent turns in memory up to `HISTORY_MESSAGES` and discards them on exit. The configured model provider receives the persona and conversation, including when using a cloud service.
+
+Use `/reset` to start over, `/help` for commands, and `/exit` or Ctrl+D to quit.
+
 ## Quick navigation
 
 Run `./ub` and choose an account by number when prompted. The dashboard offers `1` chats, `2` drafts, `3` queue, `4` status, `5` statistics and `6` diagnostics. In a chat list, enter a displayed number to open the conversation, or use `next` and `prev`. Type `0` or `menu` to refresh the dashboard. Use `close` to leave a conversation. Set `NO_COLOR=1` for plain text.
@@ -26,6 +34,8 @@ Use these commands in `./ub`, Saved Messages with the `.ub` prefix, or the contr
 | `panic`, `pause`, `resume` | Pausing stops automatic work and clears scheduled sends. Manual `write` remains available. Resume checks unread chats. |
 | `simulate on`, `simulate off` | Switching cancels current jobs and scheduled media. While enabled, previews appear in `queue`. Model requests, memory sync and control messages remain active. |
 | `purge @user yes` | Erase local contact memory, archives, drafts, cached data and audit events. Older messages stay excluded from future syncs. Telegram history, process logs and external copies remain. |
+
+Before sending with `ok` or `+`, the bot checks the latest Telegram message, including after a restart. If the chat has changed, use `redo N` to generate a new reply or `ok! N` to send the original. A failed history check or contact lookup for `redo` leaves the draft in the queue. If SQLite event deletion fails during `purge`, the bot reports partial cleanup.
 
 If delivery fails, check for partial delivery before retrying with `ok! N`. In an open chat, approvals without a number stay in that chat. If state recovery uses `state.json.bak`, review permissions and drafts before resuming. The media queue is discarded on recovery. Startup stops if both copies are unreadable.
 

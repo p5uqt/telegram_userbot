@@ -1,6 +1,7 @@
 """Команды диагностики и управления заданиями."""
 
 import asyncio
+import sqlite3
 import time
 from collections import deque
 
@@ -146,5 +147,9 @@ async def purge(user):
         for path in (memory.CONTACTS_DIR / "archive").glob(f"{uid}.*"):
             if path.is_file():
                 path.unlink()
-        await monitor.query("DELETE FROM events WHERE uid=?", uid)
+        try:
+            await monitor.query("DELETE FROM events WHERE uid=?", uid, strict=True)
+        except sqlite3.Error as exc:
+            return (f"⚠️ Частичная очистка {uid}. Память и архив удалены, "
+                    f"удаление событий не подтверждено ({exc}). Повтори purge {uid} yes")
     return f"локальная память {uid} очищена. Telegram и журналы процесса не изменены"
