@@ -76,7 +76,7 @@ async def make_draft(chat_id: int, user: User, name: str, reply: str, acts: list
     state["drafts"].append(d)
     save_state()
     try:  # всегда в «Избранное», даже при NOTIFY=off: без карточки черновик не одобрить с телефона
-        d["card"] = (await tg(client.send_message("me", draft_card(d)[:4000]))).id
+        d["card"] = (await tg(client.send_message("me", draft_card(d)[:4000], parse_mode=None, link_preview=False))).id
     except Exception as exc:  # noqa: BLE001
         print(f"[approve] не смог прислать черновик в «Избранное»: {exc}", file=sys.stderr)
     if d not in state["drafts"]:
@@ -103,7 +103,7 @@ async def close_draft(d: dict, status: str) -> None:
     if d.get("card"):
         try:
             await tg(client.edit_message("me", d["card"], (draft_card(d).rsplit("\n\n", 1)[0]
-                                                           + f"\n\n— {status}")[:4000]))
+                                                           + f"\n\n— {status}")[:4000], parse_mode=None, link_preview=False))
         except Exception as exc:  # noqa: BLE001
             print(f"[approve] карточку #{d['no']} не обновил: {exc}", file=sys.stderr)
 

@@ -123,7 +123,7 @@ async def notify(text: str, important: bool = False) -> None:
     if state.get("simulate") or CFG["notify"] == "off" or (CFG["notify"] == "important" and not important):
         return
     try:
-        await tg(client.send_message(rt.notify_target, text[:4000]))
+        await tg(client.send_message(rt.notify_target, text[:4000], parse_mode=None, link_preview=False))
     except Exception as exc:  # noqa: BLE001
         print("[notify]", exc, file=sys.stderr)
 

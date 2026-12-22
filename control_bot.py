@@ -120,6 +120,8 @@ class ControlBot:
         return bool(user) and (user.id in ids or (getattr(user, "username", None) or "").lower() in names)
 
     async def check(self, event) -> bool:
+        if not event.is_private or event.chat_id != event.sender_id or getattr(event, "via_inline", False):
+            return False
         sender = await event.get_sender()
         if self.is_admin(sender):
             return True
@@ -141,7 +143,7 @@ class ControlBot:
             try:
                 sent.append(await self.bot.send_message(
                     chat_id, part, buttons=buttons if i == len(parts) - 1 else None,
-                    parse_mode="html" if html_mode else None))
+                    parse_mode="html" if html_mode else None, link_preview=False))
             except Exception as exc:  # noqa: BLE001 — админ ещё не нажал /start, заблокировал бота…
                 log(f"не смог написать {chat_id}: {exc}")
                 break
@@ -474,7 +476,7 @@ class ControlBot:
                 text, rows = self.logs_view(admin, acc, filt, self.t(admin, "live_on", s=LOG_EVERY, m=LOG_LIVE_MIN))
                 if text != last:
                     try:
-                        await self.bot.edit_message(admin, msg_id, text, buttons=rows, parse_mode="html")
+                        await self.bot.edit_message(admin, msg_id, text, buttons=rows, parse_mode="html", link_preview=False)
                     except Exception as exc:  # noqa: BLE001
                         if "not modified" not in str(exc).lower():
                             log(f"живой лог остановлен: {exc}")   # сообщение удалили и т.п.
@@ -484,7 +486,7 @@ class ControlBot:
             self.live.pop(admin, None)
             text, rows = self.logs_view(admin, acc, filt, self.t(admin, "live_timeout", m=LOG_LIVE_MIN))
             try:
-                await self.bot.edit_message(admin, msg_id, text, buttons=rows, parse_mode="html")
+                await self.bot.edit_message(admin, msg_id, text, buttons=rows, parse_mode="html", link_preview=False)
             except Exception:  # noqa: BLE001
                 pass
         finally:
@@ -568,7 +570,7 @@ class ControlBot:
                     try:
                         await self.bot.edit_message(c["uid"], mid,
                                                     self.card_text(c["uid"], acc, no, c["draft"], status)[:4000],
-                                                    buttons=None)
+                                                    buttons=None, parse_mode=None, link_preview=False)
                     except Exception:  # noqa: BLE001 — сообщение могли удалить
                         pass
                     self.cards.pop(mid, None)

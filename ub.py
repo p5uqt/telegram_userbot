@@ -692,11 +692,7 @@ def main() -> None:
     threading.Thread(target=reader, daemon=True).start()
 
     import readline
-    hist = accounts.state_dir(accounts.MAIN) / "ub_history"
-    try:
-        readline.read_history_file(hist)
-    except OSError:
-        pass
+    # Ввод может содержать личные сообщения. История живёт только в памяти.
     readline.set_completer(lambda text, i: ([n + " " for n in state["commands"] if n.startswith(text)]
                                             + [None])[i] if readline.get_begidx() == 0 else None)
     readline.parse_and_bind("tab: complete")
@@ -723,10 +719,6 @@ def main() -> None:
             state["reading"] = False
         if not line:
             continue
-        try:
-            readline.write_history_file(hist)
-        except OSError:
-            pass
         if not execute(line):
             break
     state["quit"] = True

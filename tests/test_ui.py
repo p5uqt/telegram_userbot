@@ -102,6 +102,24 @@ class Telegram(unittest.IsolatedAsyncioTestCase):
             for n in range(1, 13)
         ]
 
+    async def test_private_controls(self):
+        event = self.event
+        event.get_sender = AsyncMock(return_value=SimpleNamespace(id=42))
+        self.bot.admins = lambda: ({42}, set())
+        for event.is_private, event.chat_id, event.via_inline in (
+            (False, -100, False), (True, 43, False), (True, 42, True)
+        ):
+            await self.bot.on_callback(event)
+        event.get_sender.assert_not_awaited()
+        self.bot.run_on.assert_not_awaited()
+        event.via_inline = False
+        self.assertTrue(await self.bot.check(event))
+
+    async def test_no_link_preview(self):
+        self.bot.bot = AsyncMock()
+        await ControlBot.send(self.bot, 42, "https://example.org/")
+        self.assertIs(self.bot.bot.send_message.await_args.kwargs["link_preview"], False)
+
     def test_bilingual_home(self):
         for lang in ("en", "ru"):
             text, rows = overview(lang, "main", sample(), "OK", True)
@@ -182,7 +200,7 @@ class Telegram(unittest.IsolatedAsyncioTestCase):
 
 class LocalProtocol(unittest.IsolatedAsyncioTestCase):
     async def test_interactive_session(self):
-        """Настоящие ub и control_client, отдельный сокет и временная история."""
+        """Настоящие ub и control_client, отдельный сокет без записи истории."""
         import asyncio
         import sys
         import tempfile
@@ -218,6 +236,7 @@ ub.main()
                         process.kill()
                         await process.wait()
                 self.assertEqual(process.returncode, 0, err.decode())
+                self.assertFalse((path / "ub_history").exists())
                 screen = out.decode()
                 self.assertEqual(screen.count("Быстрые действия"), 2)
                 for expected in ("Симуляция", "Нет черновиков", "Очередь", "За последние 24 часа"):
