@@ -411,6 +411,8 @@ class ControlBot:
             body = d["text"] or "—"
             lines = [f"<b>#{selected}  ·  {H(short(d['who'],48))}</b>  ·  <code>{H(acc)}</code>",
                      label(lang,status), "", H(body[:1500] + ("…" if len(body)>1500 else ""))]
+            if d.get("document_review"):
+                lines.insert(1, label(lang, "document_review"))
             if d["media"]:
                 lines.append("📎 " + H(short(", ".join(d["media"]),180)))
             rows = []
@@ -513,6 +515,8 @@ class ControlBot:
         if d.get("hint"):
             head += "\n" + t("card_hint", h=d["hint"])
         parts = [head]
+        if d.get("document_review"):
+            parts.append(label(self.lang(admin), "document_review"))
         if d.get("reply"):
             parts.append(d["reply"])
         for a in d.get("acts") or []:
@@ -839,7 +843,8 @@ class ControlBot:
                 await self.send(admin,d["text"])
                 return
             self.pending[admin] = {"act":"edit", "cid":number, "acc":acc, "name":d["who"]}
-            text = f"<b>#{number} · {H(d['who'])}</b>\n\n{label(lang,'edit_hint')}"
+            hint = "document_review" if d.get("document_review") else "edit_hint"
+            text = f"<b>#{number} · {H(d['who'])}</b>\n\n{label(lang, hint)}"
             await self.send(admin,text,[[btn(self.t(admin,"b_cancel"),acc,"cancel",number)]],html_mode=True)
             return
         if act in ("approve","rewrite","reject","retry") and number:

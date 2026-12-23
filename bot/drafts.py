@@ -43,6 +43,8 @@ def draft_card(d: dict) -> str:
     no = d["no"]
     head = f"✋ черновик #{no} → {d['who']}" + (f"\n(по твоему указанию: «{d['hint']}»)" if d.get("hint") else "")
     parts = [head]
+    if d.get("document_review"):
+        parts.append("⚠️ Модель видела документы из чата. Проверь вложения перед отправкой. При правке уйдёт только текст.")
     if d.get("edit") or d["reply"]:
         parts.append(d.get("edit") or d["reply"])
     for a in d["acts"]:
@@ -58,6 +60,8 @@ def draft_card(d: dict) -> str:
 
 def draft_short(d: dict) -> str:
     text = d.get("edit") or d["reply"] or d.get("caption") or ""
+    if d.get("document_review"):
+        text = "⚠️ Проверь вложения. При правке уйдёт только текст. " + text
     media = [a[1] for a in d["acts"]]
     age = int((time.time() - d["created"]) // 60)
     return (f"[{d.get('status', 'pending')}] #{d['no']} → {d['who']} ({age} мин назад): «{' '.join(text.split())[:120]}»"
@@ -65,7 +69,8 @@ def draft_short(d: dict) -> str:
 
 
 async def make_draft(chat_id: int, user: User, name: str, reply: str, acts: list, caption: str | None,
-                     now_media: bool, anon: bool, english: bool, hint_text: str, *, latest_id: int | None = None) -> None:
+                     now_media: bool, anon: bool, english: bool, hint_text: str, *, latest_id: int | None = None,
+                     document_review: bool = False) -> None:
     for old in [d for d in state["drafts"] if d["chat_id"] == chat_id and d.get("status", "pending") == "pending"]:
         await close_draft(old, f"заменён новым #{state.get('draft_seq', 0) + 1}")
     state["draft_seq"] = state.get("draft_seq", 0) + 1
@@ -73,6 +78,8 @@ async def make_draft(chat_id: int, user: User, name: str, reply: str, acts: list
          "reply": reply, "acts": [list(a) for a in acts], "caption": caption, "now_media": now_media,
          "anon": anon, "anon_partner": state.get("anon_partner") if anon else None, "english": english,
          "hint": hint_text, "created": time.time(), "latest_id": latest_id, "card": None}
+    if document_review:
+        d["document_review"] = True
     state["drafts"].append(d)
     save_state()
     try:  # всегда в «Избранное», даже при NOTIFY=off: без карточки черновик не одобрить с телефона
@@ -86,7 +93,7 @@ async def make_draft(chat_id: int, user: User, name: str, reply: str, acts: list
           + (f" + {', '.join(a[1] for a in acts)}" if acts else ""))
     for conn in CONTROL_CONNS:   # ub покажет строку text, бот управления — карточку card с кнопками
         _conn_send(conn, {"type": "msg", "kind": "draft", "no": d["no"], "card": draft_card(d),
-                          "draft": {k: d.get(k) for k in ("who", "reply", "caption", "acts", "hint")},
+                          "draft": {k: d.get(k) for k in ("who", "reply", "caption", "acts", "hint", "document_review")},
                           "text": f"✋ черновик {draft_short(d)}\n   ok {d['no']} · edit {d['no']} <текст> · "
                                   f"no {d['no']} · redo {d['no']} [указание]"})
 
@@ -171,7 +178,10 @@ async def _send_draft(d: dict, text: str | None) -> None:
     reply, caption = d["reply"], d.get("caption")
     acts = [tuple(a) for a in d["acts"]]
     if text is not None:
-        if reply or not any(a[0] == "media" for a in acts):
+        if d.get("document_review"):
+            # Правка текста не даёт согласия на действия из документа.
+            reply, acts, caption = text, [], None
+        elif reply or not any(a[0] == "media" for a in acts):
             reply = text
         else:
             caption = text   # черновик был «медиа + подпись» — правишь подпись

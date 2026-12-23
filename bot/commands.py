@@ -568,7 +568,7 @@ async def data_command(cmd: str, args: list[str]) -> str:
                            "settings": {k: chat_value_text(k, v) for k, v in cfg.items()}}, ensure_ascii=False)
     if cmd == "__drafts":
         return json.dumps([{"no": d["no"], "who": d["who"], "chat_id": d["chat_id"],
-                            "status": d.get("status", "pending"),
+                            "status": d.get("status", "pending"), "document_review": d.get("document_review", False),
                             "text": d.get("edit") or d["reply"] or d.get("caption") or "", "media": [a[1] for a in d["acts"]],
                             "age_min": int((time.time() - d["created"]) // 60)} for d in state["drafts"]],
                           ensure_ascii=False)

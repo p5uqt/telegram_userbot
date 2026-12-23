@@ -20,7 +20,7 @@ def reply_prefix(m, by_id: dict) -> str:
     quote = (getattr(m.reply_to, "quote_text", None) or "").strip()
     target = by_id.get(rid)
     if not quote and target is not None:
-        quote = recognize.PHOTO_TAG_RE.sub(recognize.media_plain, recognize.describe(target))
+        quote = recognize.PHOTO_TAG_RE.sub(recognize.media_plain, recognize.describe(target, include_document=False))
     quote = " ".join(quote.split())
     if not quote:
         return ""
@@ -35,8 +35,10 @@ def reply_prefix(m, by_id: dict) -> str:
     return f"[в ответ на {whose} «{quote}»] "
 
 
-async def collect_history(chat_id: int, name: str, *, snapshot=None):
-    """Returns (lines, manual_recent, last_text).
+async def collect_history(chat_id: int, name: str, *, snapshot=None, documents: list[dict] | None = None):
+    """Returns (lines, manual_recent, last_text, last_manual_ts).
+
+    documents collects untrusted attachment data separately from chat lines.
 
     manual_recent=True if you wrote yourself lately; last_text is the newest message
     from the stranger ("" if it was a sticker/media-only message).
@@ -51,7 +53,11 @@ async def collect_history(chat_id: int, name: str, *, snapshot=None):
     msgs = [m for m in msgs if m.id > floor_id]
     if snapshot is not None:
         snapshot[:] = msgs
-    for m in [m for m in msgs if files.is_doc(m) and m.id > floor_id][:files.DOCS_IN_HISTORY]:  # новые первыми
+    if documents is not None:
+        documents.clear()  # повторный сбор после паузы
+    docs = [m for m in msgs if files.is_doc(m)][:files.DOCS_IN_HISTORY]
+    doc_ids = {m.id for m in docs}
+    for m in docs:
         await files.load_doc(m)
     for m in [m for m in msgs if (m.voice or m.video_note or m.video) and not m.out and m.id > floor_id][:5]:
         await recognize.load_voice(m)
@@ -70,7 +76,11 @@ async def collect_history(chat_id: int, name: str, *, snapshot=None):
     for m in reversed(msgs):
         if anon and (m.id <= (state.get("anon_partner") or 0) or (not m.out and talk.is_anon_system(m))):
             continue  # only the current stranger, no bot service messages
-        body = (m.out and mymedia.media_history_label(chat_id, m.id)) or recognize.describe(m)
+        body = (m.out and mymedia.media_history_label(chat_id, m.id)) or recognize.describe(m, include_document=False)
+        # Текст и имя файла не должны влиять на распознавание просьб, язык или системные подсказки.
+        if documents is not None and m.id in doc_ids:
+            documents.append(files.document_data(m))
+            body = body.replace("[файл]", f"[файл №{len(documents)}]", 1)
         if m.out and m.voice and recognize.voice_text(m) and not mymedia.media_history_label(chat_id, m.id):
             body = recognize.voice_text(m)  # своё голосовое: только слова, иначе модель копирует «[голосовое, 0:06]»
         if not body or (anon and m.out and body.startswith("/")):

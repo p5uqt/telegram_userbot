@@ -184,7 +184,7 @@ def describe_call(msg) -> str | None:
     return f"[{kind} от него - не состоялся]"
 
 
-def describe(msg) -> str:
+def describe(msg, *, include_document: bool = True) -> str:
     call = describe_call(msg)
     if call:
         return call
@@ -200,6 +200,8 @@ def describe(msg) -> str:
     if is_ttl_gone(msg):
         return "[одноразовое медиа - уже просмотрено и исчезло]"
     if files.is_doc(msg):
+        if not include_document:
+            return f"[файл] {text}".strip()
         return files.describe_doc(msg)
     if msg.voice:
         heard = voice_text(msg)

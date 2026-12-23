@@ -40,6 +40,10 @@ LABELS = {
     "no_chats": ("No private chats yet.", "Личных чатов пока нет."),
     "review": ("Choose a draft to review or edit.", "Открой черновик, чтобы проверить текст или внести правку."),
     "edit": ("✏️ Edit", "✏️ Изменить"),
+    "document_review": (
+        "⚠️ The model saw chat documents. Check attachments before sending. Editing sends only your text.",
+        "⚠️ Модель видела документы из чата. Проверь вложения перед отправкой. При правке уйдёт только текст.",
+    ),
     "edit_hint": (
         "Send the replacement text in your next message. It will go directly to the recipient with the existing attachments.",
         "Следующее сообщение сразу уйдёт собеседнику вместо исходного текста. Вложения сохранятся.",

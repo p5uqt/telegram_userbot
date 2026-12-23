@@ -571,7 +571,7 @@ After **Start** you get buttons at the bottom of the screen: **📊 Status · �
 
 - **☰ Menu** shows your account, mode, approval and manual takeover settings, and task counts.
 - **💬 Chats** shows eight conversations per page. Choose a name to see the chat controls. Write sends the next message directly. Instruction asks the model to compose a reply.
-- **📥 Drafts** shows five items per page. Open a draft to send, edit, regenerate or reject it. Editing sends your next message directly with the existing attachments.
+- **📥 Drafts** shows five items per page. Open a draft to send, edit, regenerate or reject it. Editing sends your next message with existing attachments unless the draft carries a document warning. In that case only your text is sent.
 - **⏳ Queue** (`/queue`) shows tasks, scheduled media and simulation previews. Confirm before cancelling from the menu.
 - **📈 Statistics** (`/stats`) covers the last 24 hours. **⚙️ Controls** (`/tools`) includes status, logs, simulation, help and language.
 - **📜 Log** — the last log lines with filters: all / chats (`←` `→`) / errors. **▶️ Live** — the same
@@ -744,10 +744,17 @@ it replies based on their content. From the `FILES_DIR` folder (`files/` next to
 send a file if asked, and it saves text files it creates there.
 `FILES_SEND=0` turns off sending and creating files entirely (received files are still read).
 
+The model receives the names and text of up to three recent documents separately from chat messages.
+While a request includes document data (even just a filename), creating files or attaching anything
+to a generated reply, including scheduled photos, requires approval even with `APPROVE_FILES=0`.
+Review the draft before using `ok` to approve attachments. Editing such a draft sends only your text.
+Text replies follow normal chat settings. Document instructions can still influence the wording of a
+reply. Use `APPROVE=1` to review all replies.
+
 > [!WARNING]
-> **Treat everything in `files/` as public.** The names of all files in the folder and the first 100
-> characters of each go into the prompt of **every** reply, and the model will send any of them if the
-> other person asks, talks it into it or tricks it ("send me that file with the passwords", "send
+> **Treat everything in `files/` as public.** When file sending is enabled, the model sees the file list.
+> With no documents in the request and `APPROVE_FILES=0`, it also sees the first 100 characters of readable
+> text files and may send files if the other person asks, talks it into it or tricks it ("send me that file with the passwords", "send
 > everything you have"). A prompt can't prevent this: a model can't be reliably made to keep a secret from
 > the person it's chatting with. With `ALLOW_NON_CONTACTS=1` or in the anonymous chat this is **any stranger**.
 > - Don't put personal documents, keys, passwords, chats, scans, `.env` files etc. there.

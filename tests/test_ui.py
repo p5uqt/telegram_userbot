@@ -159,6 +159,15 @@ class Telegram(unittest.IsolatedAsyncioTestCase):
         self.assertIn("u|main|retry|12", data(rows))
         self.assertNotIn("u|main|approve|12", data(rows))
 
+    async def test_document_review_warning(self):
+        self.drafts[-1]["document_review"] = True
+        self.bot.data.return_value = self.drafts
+        text, _ = await self.bot.drafts_view(42, "main", selected=12)
+        self.assertIn("только текст", text)
+        self.assertIn("только текст", self.bot.card_text(42, "main", 12, self.drafts[-1]))
+        await self.bot.on_ui(self.event, 42, "main", "editdraft", "12")
+        self.assertIn("только текст", self.bot.send.await_args.args[1])
+
     async def test_pending_edit_not_sent_on_navigation(self):
         self.bot.data.return_value = self.drafts
         await self.bot.on_ui(self.event, 42, "main", "editdraft", "12")

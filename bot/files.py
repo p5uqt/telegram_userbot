@@ -96,6 +96,18 @@ async def load_doc(m) -> None:
         doc_cache.pop(next(iter(doc_cache)))
 
 
+def document_data(msg) -> dict:
+    """Данные для модели. Имя файла тоже задаётся отправителем."""
+    data: dict[str, str | bool] = {"name": msg.file.name or "без имени"}
+    content = doc_cache.get((msg.chat_id, msg.id))
+    if content is None:
+        data["unavailable"] = True
+    else:
+        data["text"] = content[:DOC_PROMPT_CHARS]
+        data["truncated"] = len(content) > DOC_PROMPT_CHARS
+    return data
+
+
 def describe_doc(msg) -> str:
     name = msg.file.name or "без имени"
     caption = (msg.text or "").strip()
@@ -146,16 +158,16 @@ def create_file(name: str, content: str) -> Path | None:
     return path
 
 
-def files_note() -> str:
+def files_note(*, previews: bool = True) -> str:
     if not FILES_SEND:
         return ("=== Файлы ===\n"
-                "Тебе могут присылать файлы: в переписке они выглядят как [файл «имя»] с содержимым - "
+                "Документы отмечены как [файл №…]. Если текст доступен в данных вложений, "
                 "читай и отвечай по нему как человек, не пересказывай целиком.\n"
                 "Сам ты файлы не отправляешь и не создаёшь: если просят - откажись по-человечески.")
     lines = []
     for f in list_files():
         kb = max(1, f.stat().st_size // 1024)
-        txt = None if APPROVE_FILES else read_text_file(f)
+        txt = read_text_file(f) if previews and not APPROVE_FILES else None
         preview = ""
         if txt:
             first = " ".join(txt.split())[:100]
@@ -164,7 +176,7 @@ def files_note() -> str:
     listing = "\n".join(lines) or "(пусто)"
     return (
         "=== Файлы ===\n"
-        "Тебе могут присылать файлы: в переписке они выглядят как [файл «имя»] с содержимым - "
+        "Документы отмечены как [файл №…]. Если текст доступен в данных вложений, "
         "читай и отвечай по нему как человек, не пересказывай целиком.\n"
         "У тебя есть папка с файлами, которые ты можешь отправить:\n" + listing + "\n"
         "Отправить файл из списка - в конце ответа отдельной строкой: [отправить: имя_файла]\n"

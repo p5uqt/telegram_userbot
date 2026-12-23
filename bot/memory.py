@@ -110,10 +110,10 @@ def save_contact(user: User, data: dict) -> None:
 def _log_line(m) -> str | None:
     # своё медиа, отправленное ботом, — с описанием («[ты отправил голосовое: говорю: «…»]»),
     # а не пустым «[голосовое сообщение]»: иначе в памяти о человеке теряется, о чём оно
-    body = (m.out and mymedia.media_history_label(m.chat_id, m.id)) or recognize.describe(m)
+    body = (m.out and mymedia.media_history_label(m.chat_id, m.id)) or recognize.describe(m, include_document=False)
     if not body:
         return None
-    body = recognize.PHOTO_TAG_RE.sub(recognize.media_plain, body).split("\n--- содержимое ---")[0]
+    body = recognize.PHOTO_TAG_RE.sub(recognize.media_plain, body)
     body = " ".join(body.split())
     who = ("Я" if is_bot_msg(m.chat_id, m.id) else "Я (вручную)") if m.out else "Он/она"
     return f"[{m.date.astimezone().strftime('%d.%m.%y %H:%M')}] #{m.id} {who}: {body}"

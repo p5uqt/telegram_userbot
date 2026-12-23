@@ -236,6 +236,8 @@ class Panel:
                 ),
                 *("  " + line for line in wrap(d["text"] or "Без текста", self.width - 2)),
             ]
+            if d.get("document_review"):
+                rows.extend(wrap("Проверь вложения после чтения документа. При правке уйдёт только текст.", self.width))
             if d["media"]:
                 rows.append("  " + clip(", ".join(d["media"]), self.width - 2))
             if status == "failed":

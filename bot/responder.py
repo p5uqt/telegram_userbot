@@ -64,6 +64,7 @@ async def respond(chat_id: int, user: User) -> None:
     delivery.partner.set(state["anon_partner"] if anon else None)
     name = ANON_NAME if anon else display_name(user)
     snapshot = []
+    documents: list[dict] = []
     t0 = time.time()
     hint = owner_hint(chat_id)
     hint_text = hint[0] if hint else ""
@@ -72,7 +73,9 @@ async def respond(chat_id: int, user: User) -> None:
         auto_note = hint[0]
     else:
         auto_note = ""
-    history, manual_recent, last_text, last_manual_ts = await chat_history.collect_history(chat_id, name, snapshot=snapshot)
+    history, manual_recent, last_text, last_manual_ts = await chat_history.collect_history(
+        chat_id, name, snapshot=snapshot, documents=documents
+    )
     last_turn = next((t for t in map(talk._history_turn, reversed(history)) if t), None)
     proactive = bool(last_turn and last_turn[0] == "assistant")  # собеседник молчит, пишем первыми
     if proactive and not hint_text and not auto_note:
@@ -96,7 +99,9 @@ async def respond(chat_id: int, user: User) -> None:
         await asyncio.sleep(min(wait + 1, 180))
         if state["paused"] or not state.get("anon_active") or chat_id in manual_during:
             return
-        history, manual_recent, last_text, last_manual_ts = await chat_history.collect_history(chat_id, name, snapshot=snapshot)
+        history, manual_recent, last_text, last_manual_ts = await chat_history.collect_history(
+            chat_id, name, snapshot=snapshot, documents=documents
+        )
         if manual_recent:
             return  # ты всё ещё пишешь сам
     if not rate_ok(chat_id, anon):
@@ -166,6 +171,9 @@ async def respond(chat_id: int, user: User) -> None:
                            "свои прошлые сообщения.")
     file_actions: list[tuple] = []
 
+    def messages(extra: str) -> list[dict]:
+        return prompt.build_messages(name, history, extra, note, uid=chat_id, documents=documents)
+
     def pull(raw: str) -> str:
         text, acts = files.extract_file_actions(raw)
         if acts:
@@ -197,7 +205,7 @@ async def respond(chat_id: int, user: User) -> None:
     else:
         # с подтверждением «печатает» не показываем: ответ может вообще не уйти
         async with (contextlib.nullcontext() if approval else client.action(chat_id, "typing")):
-            reply = pull(await budget.generate(prompt.build_messages(name, history, first_extra, note, uid=chat_id)))
+            reply = pull(await budget.generate(messages(first_extra)))
     if state["paused"] or chat_id in manual_during:  # you jumped in meanwhile
         return
     if anon and not state.get("anon_active"):
@@ -212,7 +220,7 @@ async def respond(chat_id: int, user: User) -> None:
         extra = ("Молчать нельзя. Даже если сообщение тупое, короткое, стикер или бред - "
                  "ответь коротко, по-человечески, обычным текстом: отреагируй, подколи "
                  "или переспроси. Не пиши [skip] и никаких служебных пометок.")
-        reply = pull(await budget.generate(prompt.build_messages(name, history, extra, note, uid=chat_id)))
+        reply = pull(await budget.generate(messages(extra)))
         if state["paused"] or chat_id in manual_during:
             return
         if anon and not state.get("anon_active"):
@@ -253,7 +261,7 @@ async def respond(chat_id: int, user: User) -> None:
     if problem:
         kind, extra = problem
         print(f"[{name}] ответ звучит как бот ({kind}): «{reply}» — переписываю")
-        reply2 = postprocess.humanize(pull(await budget.generate(prompt.build_messages(name, history, extra, note, uid=chat_id))))
+        reply2 = postprocess.humanize(pull(await budget.generate(messages(extra))))
         if state["paused"] or chat_id in manual_during:
             return
         has_media = any(a[0] == "media" for a in file_actions)
@@ -276,7 +284,7 @@ async def respond(chat_id: int, user: User) -> None:
         extra = (f"Ты уже спрашивал похожее раньше («{dup_q}»), ответ есть в переписке. "
                  "Ответь иначе: отреагируй на его последнее сообщение и, если хочешь, "
                  "спроси что-то НОВОЕ, чего ещё не спрашивал.")
-        reply2 = postprocess.humanize(pull(await budget.generate(prompt.build_messages(name, history, extra, note, uid=chat_id))))
+        reply2 = postprocess.humanize(pull(await budget.generate(messages(extra))))
         if state["paused"] or chat_id in manual_during:
             return
         if reply2 and not talk.repeats_question(reply2, talk.asked_questions(history)):
@@ -295,7 +303,7 @@ async def respond(chat_id: int, user: User) -> None:
         print(f"[{name}] дубль — переспрашиваю")
         extra = ("Ты уже писал это сообщение. Скажи иначе, другими словами, коротко. "
                  "Без повторов и без служебных пометок.")
-        reply2 = postprocess.humanize(pull(await budget.generate(prompt.build_messages(name, history, extra, note, uid=chat_id))))
+        reply2 = postprocess.humanize(pull(await budget.generate(messages(extra))))
         if state["paused"] or chat_id in manual_during:
             return
         if not reply2 or postprocess.norm_reply(reply2) in prev:
@@ -378,7 +386,7 @@ async def respond(chat_id: int, user: User) -> None:
             # модель перепутала вид (видео вместо фото) — переспрашиваем, показав только подходящие файлы
             fix = (mymedia.media_ask_note(chat_id, asked, history) + " В прошлый раз ты поставил тег файла не того вида - "
                    "так нельзя.")
-            raw2 = await budget.generate(prompt.build_messages(name, history, fix, note, uid=chat_id))
+            raw2 = await budget.generate(messages(fix))
             if state["paused"] or chat_id in manual_during:
                 return
             text2, acts2 = files.extract_file_actions(raw2)
@@ -404,7 +412,7 @@ async def respond(chat_id: int, user: User) -> None:
                            "коротко, что щас, чуть позже скинешь.",
             }.get(why_drop, "Сейчас ничего не отправляй: ни фото, ни видео, ни голосовое - и не пиши, что "
                             "отправляешь или скинешь. Просто ответь на его сообщение обычным текстом.")
-            redo = pull(await budget.generate(prompt.build_messages(name, history, extra, note, uid=chat_id)))
+            redo = pull(await budget.generate(messages(extra)))
             if state["paused"] or chat_id in manual_during:
                 return
             redo = postprocess.humanize(redo)
@@ -450,10 +458,12 @@ async def respond(chat_id: int, user: User) -> None:
         if hint == owner_hints.get(chat_id):
             owner_hints.pop(chat_id, None)
         return
-    if approval or (files.APPROVE_FILES and any(a[0] != "media" for a in file_actions)):
+    # Проверяем итоговые действия после всех повторных генераций, включая отложенные медиа.
+    document_review = bool(documents and file_actions)
+    if approval or document_review or (files.APPROVE_FILES and any(a[0] != "media" for a in file_actions)):
         # не отправляем: черновик тебе на подтверждение (ok / edit / no / redo)
         await drafts.make_draft(chat_id, user, name, reply, file_actions, caption, bool(hint_text), anon,
-                         talk.is_english(history), hint_text, latest_id=latest_id)
+                         talk.is_english(history), hint_text, latest_id=latest_id, document_review=document_review)
         if hint and owner_hints.get(chat_id) == hint:
             owner_hints.pop(chat_id, None)   # указание учтено в черновике
         elif hint and auto_hints.get(chat_id) == hint:
